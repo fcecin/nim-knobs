@@ -1,0 +1,5 @@
+host:      127.0.0.1
+port:      9000
+min-peers: 4
+timeout:   30s
+summary:   config-file=, host=127.0.0.1, port=9000, min-peers=4, max-peers=50, timeout=30s, token=<redacted>

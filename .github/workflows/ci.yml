@@ -1,0 +1,306 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare-nim-linux:
+    name: Prepare Nim (ubuntu-latest, Nim ${{ matrix.nim }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        nim: ["2.2.4", "2.2.6", "2.4.2"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: ${{ matrix.nim }}
+
+  test-matrix:
+    name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
+    needs: prepare-nim-linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            nim: "2.2.4"
+            mm: orc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.2.4"
+            mm: refc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: refc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: arc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: refc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: atomicArc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: danger
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: panics
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: threads-off
+          - os: ubuntu-latest
+            nim: "2.4.2"
+            mm: orc
+            mode: debug
+          - os: ubuntu-latest
+            nim: "2.4.2"
+            mm: orc
+            mode: release
+          - os: macos-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: ${{ matrix.nim }}
+          packages-list: "true"
+      - name: Install results dependency
+        shell: bash
+        run: |
+          if [ "${{ matrix.nim }}" = "2.4.2" ]; then
+            nimble install -y --useSystemNim "results@>=0.5.1"
+          else
+            nimble install -y --solver:legacy "results@>=0.5.1"
+          fi
+      - name: Run all tests and examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          FLAGS="--mm:${{ matrix.mm }} --warning:UnusedImport:on --warningAsError:UnusedImport:on --hints:off --outdir:build"
+          if [ "${{ matrix.mode }}" = "release" ]; then
+            FLAGS="$FLAGS --threads:on -d:release"
+          elif [ "${{ matrix.mode }}" = "danger" ]; then
+            FLAGS="$FLAGS --threads:on -d:danger -u:release"
+          elif [ "${{ matrix.mode }}" = "panics" ]; then
+            FLAGS="$FLAGS --threads:on --panics:on"
+          elif [ "${{ matrix.mode }}" = "threads-off" ]; then
+            FLAGS="$FLAGS --threads:off"
+          else
+            FLAGS="$FLAGS --threads:on"
+          fi
+          for t in tests/test_*.nim; do
+            echo "=== $t (${{ matrix.mm }} ${{ matrix.mode }}) ==="
+            nim c -r $FLAGS "$t"
+          done
+          for ex in examples/e*.nim; do
+            echo "=== $ex (${{ matrix.mm }} ${{ matrix.mode }}) ==="
+            nim c -r $FLAGS "$ex"
+          done
+      - name: Verify book listings on macOS
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: nim c -r --mm:orc --threads:on --outdir:build --hints:off docs/tools/book.nim check
+
+  sanitizers:
+    name: Sanitizers (ASan+LSan, ${{ matrix.mm }})
+    needs: prepare-nim-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: "2.2.6"
+          packages-list: "true"
+      - name: Install results dependency
+        shell: bash
+        run: nimble install -y --solver:legacy "results@>=0.5.1"
+      - name: ASan + LeakSanitizer (-d:useMalloc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ASAN="--mm:${{ matrix.mm }} --threads:on -d:useMalloc --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
+          for t in tests/test_*.nim; do
+            echo "=== ASan+LSan: $t (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$t"
+          done
+          for ex in examples/e*.nim; do
+            echo "=== ASan+LSan: $ex (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$ex"
+          done
+
+  nimble-tasks:
+    name: Nimble tasks (${{ matrix.os }})
+    needs: prepare-nim-linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: "2.2.6"
+          packages-list: "true"
+      - name: Check package file
+        shell: bash
+        run: nimble check
+      - name: Run nimble test (ORC + REFC)
+        shell: bash
+        run: nimble -y test
+      - name: Run nimble examples
+        shell: bash
+        run: nimble -y examples
+      - name: Run nimble bookcheck and html
+        shell: bash
+        run: |
+          nimble -y bookcheck
+          nimble -y html
+          test -s build/book-html/index.html
+          test -s build/book-html/story.html
+
+  lint-docs-and-clean-room:
+    name: Lint, Purity, API Docs & Clean-Room Consumer
+    needs: prepare-nim-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: "2.2.6"
+          packages-list: "true"
+      - name: Install results dependency
+        shell: bash
+        run: nimble install -y --solver:legacy "results@>=0.5.1"
+      - name: Cross-OS and cross-MM module checks (UnusedImport as error)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for os in linux windows macosx; do
+            for mm in orc arc refc; do
+              for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/net.nim knobs/expand.nim knobs/facade.nim; do
+                echo "=== nim check $m (--os:$os --mm:$mm) ==="
+                nim check --os:$os --mm:$mm --threads:on --hints:off \
+                  --warning:UnusedImport:on --warningAsError:UnusedImport:on "$m"
+              done
+            done
+          done
+          for f in knobs/internal/*.nim docs/tools/*.nim examples/*.nim tests/test_*.nim; do
+            echo "=== nim check $f ==="
+            nim check --threads:on --hints:off \
+              --warning:UnusedImport:on --warningAsError:UnusedImport:on "$f"
+          done
+      - name: Verify Layer 1 and Layer 2 module isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build/purity_core build/purity_l2
+          nim c --compileOnly --mm:orc --threads:on --hints:off \
+            --nimcache:build/purity_core examples/e04_pure_core.nim
+          if ls -1 build/purity_core/*.c | grep -qE '(@p(std@s)?(os|cmdline|envvars|net|json|parsejson)\.nim\.c|wire_|@ssurface\.nim\.c|@spanel\.nim\.c|@sschema\.nim\.c)'; then
+            echo "Layer 1 purity violated:"
+            ls -1 build/purity_core/*.c
+            exit 1
+          fi
+          nim c --compileOnly --mm:orc --threads:on --hints:off \
+            --nimcache:build/purity_l2 examples/e02_multi_surface.nim
+          if ls -1 build/purity_l2/*.c | grep -qE '@p(std@s)?(net|json|parsejson)\.nim\.c'; then
+            echo "Layer 2 purity violated:"
+            ls -1 build/purity_l2/*.c
+            exit 1
+          fi
+      - name: Build API docs with zero broken links
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/apidocs
+          for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/net.nim knobs/expand.nim knobs/facade.nim; do
+            echo "=== nim doc $m ==="
+            nim doc --hints:off --warningAsError:BrokenLink:on --outdir:build/apidocs "$m"
+          done
+      - name: Verify book listings, HTML build, and clean docs tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          nim c -r --mm:orc --threads:on --outdir:build --hints:off docs/tools/book.nim check
+          nim c -r --mm:orc --threads:on --outdir:build --hints:off docs/tools/book.nim html
+          test -s build/book-html/index.html
+          test -s build/book-html/story.html
+          git diff --exit-code -- docs/
+      - name: Clean-room Nimble install and external consumer check
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          mkdir -p "$TMPDIR/nimble" "$TMPDIR/consumer"
+          cp "$HOME/.nimble/packages_official.json" "$TMPDIR/nimble/packages_official.json"
+          nimble --nimbleDir:"$TMPDIR/nimble" install -y --solver:legacy
+          PKG_DIR="$TMPDIR/nimble/pkgs2"
+          if [ ! -d "$PKG_DIR" ]; then
+            PKG_DIR="$TMPDIR/nimble/pkgs"
+          fi
+          cp examples/e04_pure_core.nim examples/e03_standalone_cli.nim \
+             docs/code/ch06/layer3_expand_and_facade.nim "$TMPDIR/consumer/"
+          (
+            cd "$TMPDIR/consumer"
+            for f in e04_pure_core.nim e03_standalone_cli.nim layer3_expand_and_facade.nim; do
+              echo "=== clean-room consumer: $f ==="
+              nim c -r --skipParentCfg --clearNimblePath --nimblePath:"$PKG_DIR" \
+                --mm:orc --threads:on --warning:UnusedImport:on --warningAsError:UnusedImport:on \
+                --hints:off -o:"$TMPDIR/consumer/${f%.nim}" "$f"
+            done
+          )

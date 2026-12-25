@@ -1,0 +1,5 @@
+CLI port:        9090
+RelayJson port:  9000
+LightJson port:  0
+LightJson err:   light mode manages peer count automatically
+Tombstone err:   legacy-key was removed; use api-token

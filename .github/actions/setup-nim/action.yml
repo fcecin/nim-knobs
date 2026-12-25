@@ -1,0 +1,106 @@
+name: Setup Nim
+description: Install and cache a Nim toolchain from GitHub releases and optionally seed Nimble's package list.
+
+inputs:
+  nim-version:
+    description: Exact Nim version to install (e.g. "2.2.6")
+    required: true
+  packages-list:
+    description: Pre-download Nimble's official package list from GitHub
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Nim toolchain
+      id: cache-nim
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/nim-${{ inputs.nim-version }}
+        key: nim-toolchain-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.nim-version }}
+
+    - name: Install Nim ${{ inputs.nim-version }}
+      if: steps.cache-nim.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NIM_VERSION: ${{ inputs.nim-version }}
+      run: |
+        set -euo pipefail
+        base_url="https://github.com/nim-lang/website/releases/download/downloads"
+        curl_opts=(-fsSL --connect-timeout 15 --max-time 180 --retry 5 --retry-delay 3 --retry-all-errors)
+
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+        else
+          temp_dir="$RUNNER_TEMP"
+        fi
+        mkdir -p "$temp_dir"
+        rm -rf "${temp_dir}/nim-${NIM_VERSION}"
+
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          archive="${temp_dir}/nim-${NIM_VERSION}_x64.zip"
+          curl "${curl_opts[@]}" "${base_url}/nim-${NIM_VERSION}_x64.zip" -o "$archive"
+          sysdir="$(cygpath -S)"
+          "$sysdir/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$temp_dir")"
+          rm -f "$archive"
+        elif [ "$RUNNER_OS" = "Linux" ] && [ "$RUNNER_ARCH" = "X64" ]; then
+          archive="${temp_dir}/nim-${NIM_VERSION}-linux_x64.tar.xz"
+          curl "${curl_opts[@]}" "${base_url}/nim-${NIM_VERSION}-linux_x64.tar.xz" -o "$archive"
+          tar -xJf "$archive" -C "$temp_dir"
+          rm -f "$archive"
+        else
+          archive="${temp_dir}/nim-${NIM_VERSION}.tar.xz"
+          curl "${curl_opts[@]}" "${base_url}/nim-${NIM_VERSION}.tar.xz" -o "$archive"
+          tar -xJf "$archive" -C "$temp_dir"
+          rm -f "$archive"
+          (
+            cd "${temp_dir}/nim-${NIM_VERSION}"
+            ./build.sh
+            ./bin/nim c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch
+            ./koch boot -d:release --skipUserCfg --skipParentCfg --hints:off
+            ./koch nimble --skipUserCfg --skipParentCfg --hints:off
+          )
+        fi
+
+    - name: Add Nim to PATH (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        NIM_VERSION: ${{ inputs.nim-version }}
+      run: |
+        mkdir -p "$HOME/.nimble/bin"
+        echo "${RUNNER_TEMP}/nim-${NIM_VERSION}/bin" >> "$GITHUB_PATH"
+        echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+
+    - name: Add Nim to PATH (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        NIM_VERSION: ${{ inputs.nim-version }}
+      run: |
+        echo "$Env:RUNNER_TEMP\nim-$Env:NIM_VERSION\bin" >> $Env:GITHUB_PATH
+        mkdir -Force ~\.nimble\bin | Out-Null
+        (Resolve-Path ~\.nimble\bin).Path >> $Env:GITHUB_PATH
+
+    - name: Seed Nimble package list
+      if: inputs.packages-list == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          nimble_dir="$(cygpath -u "$USERPROFILE")/.nimble"
+        else
+          nimble_dir="$HOME/.nimble"
+        fi
+        mkdir -p "$nimble_dir"
+        curl -fsSL --connect-timeout 15 --max-time 60 --retry 5 --retry-delay 3 --retry-all-errors \
+          "https://raw.githubusercontent.com/nim-lang/packages/master/packages.json" \
+          -o "$nimble_dir/packages_official.json"
+
+    - name: Print versions
+      shell: bash
+      run: |
+        which nim
+        nim -v
+        nimble -v

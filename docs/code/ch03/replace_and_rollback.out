@@ -1,0 +1,4 @@
+after t1:       min=6 max=8
+after replace:  min=4 max=8
+bad apply err:  min-workers cannot exceed max-workers
+after rollback: min=4 max=8

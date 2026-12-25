@@ -1,0 +1,8 @@
+tls off -> cert live:     ''
+tls off -> cert deferred: true
+gate notices:             2
+  tls-cert: ignored because gate 'tls' is not enabled
+  tls-key: ignored because gate 'tls' is not enabled
+tls on  -> cert live:     '/etc/certs/node.pem'
+tls on  -> cert source:   preset (default-certs)
+gate notices now:         0

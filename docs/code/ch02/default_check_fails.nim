@@ -1,0 +1,12 @@
+# ch02/default_check_fails.nim
+import knobs
+
+knobs BrokenConf:
+  minWorkers int, "Minimum workers.", default = 16
+  maxWorkers int, "Maximum workers.", default = 4
+  check minWorkers <= maxWorkers: "min-workers cannot exceed max-workers"
+
+panel BrokenPanel(b: BrokenConf):
+  precedence cli > default
+
+discard initBrokenPanelSession()

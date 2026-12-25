@@ -1,0 +1,3 @@
+max-peers (wanted 0): 25
+tls active:           false
+tls-cert on disk:     /etc/certs/node.pem

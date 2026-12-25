@@ -1,0 +1,7 @@
+local/
+tmp/
+build/
+nimbledeps/
+nimble.paths
+nimble.develop
+*.log
