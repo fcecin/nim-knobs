@@ -1,4 +1,4 @@
-CLI port:        9090
+CLI port:        9090 [cli (--listen-port)]
 RelayJson port:  9000
 LightJson port:  0
 LightJson err:   light mode manages peer count automatically

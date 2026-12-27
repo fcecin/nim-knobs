@@ -1,5 +1,5 @@
 # ch05/prepend_and_mandatory.nim
-import knobs
+import knobs/core
 
 knobs SecConf:
   tls        bool,        "Enable TLS."
@@ -24,8 +24,8 @@ let tenantOv = KnobOverlay(
   rank: SecPanel.rank("tenant"),
   name: "team-a",
   entries: @[
-    # Lower rank disagreeing on scalar `tls` is shadowed cleanly, not an error.
-    knobEntry("tls", false, overrideMsg = "forced on by orgPolicy"),
+    # Lower rank disagreeing on scalar `tls` is shadowed with an automatic notice.
+    knobEntry("tls", false),
     knobEntry("allow-cidrs", @["192.168.0.0/16"]),
   ],
 )
@@ -43,7 +43,7 @@ let cliDisableTls = KnobOverlay(
 )
 echo "higher-rank vs mandatory: ", session.apply(cliDisableTls).error()
 
-# On a `prepend` list, `mandatory = true` forbids any other overlay from extending it.
+# On a `prepend` list, `mandatory = true` asserts the exact final resolved list.
 var locked = initSecPanelSession()
 let lockedOrg = KnobOverlay(
   rank: SecPanel.rank("orgPolicy"),

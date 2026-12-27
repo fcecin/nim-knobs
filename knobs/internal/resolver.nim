@@ -1,35 +1,62 @@
 ## Pure Layer 1 hierarchical authority, law, and constraint resolver.
 ## Zero `std/os`, zero `std/net`, zero wire codecs, zero CLI flag formatting.
-## Every authority — Layer 1 overlays, panel surfaces, and standalone `knobs` —
-## runs through the single unified `resolveSession` engine.
+## Every authority runs through the single unified `resolveSession` engine.
 
 {.push raises: [].}
 
-import std/[algorithm, macros, sets, strutils, tables], results
+import std/[algorithm, sets, strutils, tables]
+
+import results
+
 import ./[gates, parsers, reflect, types]
 
 type
-  KnobReplayLedger[T] = object
-    initialized: bool
+  KnobSessionCore[T] = object
+    data: T
+    prov: KnobProvenance
+    notic: seq[KnobNotice]
     baseState: T
-    schemaBaseState: T
-    hasSchemaBase: bool
     baseMetas: seq[KnobMeta]
     baseNotices: seq[KnobNotice]
-    baseDefaults: seq[tuple[key, val: string]]
+    surfaceDefaults: seq[OverlayEntry]
     baseRequiredMsgs: Table[string, string]
     baseForbiddenKeys: seq[string]
+    canonicalToWire: Table[string, string]
     invariant: KnobInvariant[T]
     appliedOverlays: seq[KnobOverlay]
     deferredChildren: Table[string, SourcedVal]
     sources: Table[string, string]
+    hasMissingRequired: bool
+
+  SessionResolveFn[T] = proc(
+    panel: CompiledPanel,
+    core: var KnobSessionCore[T],
+    candidateOverlays: seq[KnobOverlay],
+    invariant: KnobInvariant[T],
+    validate: bool,
+    checkRequired: bool,
+    isInit: bool,
+  ): Result[void, string] {.nimcall, gcsafe, raises: [].}
+
+  SessionFormatFn[T] =
+    proc(obj: T): string {.nimcall, noSideEffect, gcsafe, raises: [].}
+
+  SessionReadStrFn[T] =
+    proc(obj: T, key: string): Opt[string] {.nimcall, noSideEffect, gcsafe, raises: [].}
+
+  SessionWireFieldsFn[T] = proc(obj: T, fields: var seq[WireField]) {.
+    nimcall, noSideEffect, gcsafe, raises: []
+  .}
 
   KnobSession*[T] = object
-    ## Encapsulated Layer 1 resolution state: read via getters, mutate only via `apply`/`retract`/`updatePriv`.
-    data: T
-    prov: KnobProvenance
-    notic: seq[KnobNotice]
-    replay: KnobReplayLedger[T]
+    ## Encapsulated Layer 1 state; mutate via `apply`, `retract`, or `updatePriv`.
+    initialized: bool
+    panel: CompiledPanel
+    resolveFn: SessionResolveFn[T]
+    fmtStateFn: SessionFormatFn[T]
+    readStrFn: SessionReadStrFn[T]
+    wireFieldsFn: SessionWireFieldsFn[T]
+    core: KnobSessionCore[T]
 
 func rank*(p: static CompiledPanel, name: static string): KnobRank =
   ## Compile-time-verified lookup of a rank declared in `p.precedence`.
@@ -37,7 +64,7 @@ func rank*(p: static CompiledPanel, name: static string): KnobRank =
     let target = KnobRank(name)
     doAssert hasRank(p.precedence, target),
       "rank '" & name & "' is not declared in panel precedence"
-  KnobRank(name)
+  return KnobRank(name)
 
 func rankIndex*(precedence: openArray[KnobRank], rank: KnobRank): int =
   ## Lower index means higher precedence; returns `high(int)` if absent.
@@ -48,119 +75,27 @@ func rankIndex*(precedence: openArray[KnobRank], rank: KnobRank): int =
 
 func outranks*(precedence: openArray[KnobRank], a, b: KnobRank): bool =
   ## True when rank `a` has strictly higher precedence than rank `b`.
-  rankIndex(precedence, a) < rankIndex(precedence, b)
+  return rankIndex(precedence, a) < rankIndex(precedence, b)
 
-# --- Open generic `toKnobVal` + single `knobEntry` builder --------------------
+# --- Overlay diff helper ------------------------------------------------------
 
-func toKnobScalar*(v: bool): KnobScalar =
-  knobBool(v)
-
-func toKnobScalar*(v: string): KnobScalar =
-  knobStr(v)
-
-func toKnobScalar*[T: SomeInteger](v: T): KnobScalar =
-  knobInt($v)
-
-func toKnobScalar*[T: SomeFloat](v: T): KnobScalar =
-  knobFloat($v)
-
-func toKnobScalar*[E: enum and not bool](v: E): KnobScalar =
-  knobStr($v)
-
-func toKnobScalar*[T](v: Secret[T]): KnobScalar =
-  mixin toKnobScalar
-  toKnobScalar(v.reveal())
-
-func toKnobVal*[T](v: T): KnobVal =
-  mixin toKnobScalar
-  when T is KnobVal:
-    v
-  elif T is Secret:
-    toKnobVal(v.reveal())
-  elif T is seq or T is array:
-    var items = newSeqOfCap[KnobScalar](v.len)
-    for item in v:
-      items.add(toKnobScalar(item))
-    knobSeq(items)
-  else:
-    knobVal(toKnobScalar(v))
-
-func knobEntry*[T](
-    key: string,
-    val: T,
-    overrideLevel = KnobNoticeLevel.knWarn,
-    overrideMsg = "",
-    mandatory = false,
-    mandatoryMsg = "",
-    source = "",
-): OverlayEntry =
-  ## Constructs an overlay entry from any scalar, `Secret[U]`, `seq[U]`, `array`, or `KnobVal`.
-  mixin toKnobVal
-  OverlayEntry(
-    key: key,
-    val: toKnobVal(val),
-    source: source,
-    mandatory: mandatory,
-    overrideLevel: overrideLevel,
-    overrideMsg: overrideMsg,
-    mandatoryMsg: mandatoryMsg,
-  )
-
-func addDiffEntry[U](entries: var seq[OverlayEntry], key: string, v: U) =
-  mixin toKnobVal
-  when U is Opt:
-    if v.isSome():
-      addDiffEntry(entries, key, v.get())
-  elif U is Secret:
-    addDiffEntry(entries, key, v.reveal())
-  else:
-    entries.add(knobEntry(key, v))
-
-proc diffOverlayEntries[T](
-    cur, base: T, entries: var seq[OverlayEntry], prefix: static string = ""
-) =
-  for fname, cVal, bVal in fieldPairs(cur, base):
-    when cVal.hasCustomPragma(knobGroup):
-      const nextPfx = nextGroupPrefix(cVal, prefix)
-      diffOverlayEntries(cVal, bVal, entries, nextPfx)
-    elif cVal.hasCustomPragma(knobOptGroup):
-      const og = cVal.getCustomPragmaVal(knobOptGroup)
-      const toggleName = optNameFor(prefix, fname, og.toggle)
-      const nextPfx = nextOptGroupPrefix(og.prefix, prefix)
-      type Inner = typeof(cVal.get())
-      if cVal.isSome() != bVal.isSome():
-        entries.add(knobEntry(toggleName, cVal.isSome()))
-        if cVal.isSome():
-          diffOverlayEntries(cVal.get(), default(Inner), entries, nextPfx)
-      elif cVal.isSome() and bVal.isSome():
-        diffOverlayEntries(cVal.get(), bVal.get(), entries, nextPfx)
-    elif cVal.hasCustomPragma(knob):
-      const info = cVal.getCustomPragmaVal(knob)
-      if fieldsDiffer(cVal, bVal):
-        let k = optNameFor(prefix, fname, info.name)
-        addDiffEntry(entries, k, cVal)
-
-proc diffOverlay*[T](
-    rank: KnobRank, cur, base: T, name = ""
-): KnobOverlay =
+proc diffOverlay*[T](rank: KnobRank, cur, base: T, name = ""): KnobOverlay =
   ## Builds a `KnobOverlay` at `rank` containing every knob in `cur` differing from `base`.
   var entries: seq[OverlayEntry]
   diffOverlayEntries(cur, base, entries)
-  KnobOverlay(rank: rank, name: name, entries: entries)
+  return KnobOverlay(rank: rank, name: name, entries: entries)
 
 func expectOrAssert*(r: Result[void, string], prefix = "") =
   if r.isErr():
     if prefix.len > 0:
       raiseAssert(prefix & r.error())
-    else:
-      raiseAssert(r.error())
+    raiseAssert(r.error())
 
 func expectOrAssert*[T](r: Result[T, string], prefix = ""): T =
-  r.valueOr:
+  return r.valueOr:
     if prefix.len > 0:
       raiseAssert(prefix & error)
-    else:
-      raiseAssert(error)
+    raiseAssert(error)
 
 # --- Encapsulated `KnobSession[T]` read-only accessors & inspection -----------
 
@@ -170,91 +105,141 @@ func maskKnobVal(rawVal: KnobVal): KnobVal =
     masked.add(
       KnobScalar(kind: item.kind, raw: (if item.raw.len > 0: "<redacted>" else: ""))
     )
-  KnobVal(isSeq: rawVal.isSeq, items: masked)
+  return KnobVal(isSeq: rawVal.isSeq, items: masked)
 
 func effectiveMetasWithProv[T](
     obj: T, baseMetas: openArray[KnobMeta], prov: KnobProvenance
 ): seq[KnobMeta] =
-  result = if baseMetas.len > 0: @baseMetas else: schemaMetas(obj)
+  var metas =
+    if baseMetas.len > 0:
+      @baseMetas
+    else:
+      schemaMetas(obj)
   if baseMetas.len > 0 and prov.len > 0:
     var seen = initHashSet[string]()
-    for m in result:
+    for m in metas:
       seen.incl(m.name)
     for m in schemaMetas(obj):
       if m.name notin seen and prov.hasKey(m.name):
         seen.incl(m.name)
-        result.add(m)
+        metas.add(m)
+  return metas
+
+func dispKey(keyMap: Table[string, string], key: string): string =
+  if keyMap.len == 0:
+    return key
+  return keyMap.getOrDefault(key, key)
 
 func state*[T](s: KnobSession[T]): lent T =
-  s.data
+  return s.core.data
 
 func provenance*[T](s: KnobSession[T]): lent KnobProvenance =
-  s.prov
+  return s.core.prov
 
 func notices*[T](s: KnobSession[T]): lent seq[KnobNotice] =
-  s.notic
+  return s.core.notic
 
 func overlays*[T](s: KnobSession[T]): seq[KnobOverlay] =
   ## Returns applied overlays with `Secret[T]` entry payloads redacted.
-  result = newSeqOfCap[KnobOverlay](s.replay.appliedOverlays.len)
-  for ov in s.replay.appliedOverlays:
+  var masked = newSeqOfCap[KnobOverlay](s.core.appliedOverlays.len)
+  for ov in s.core.appliedOverlays:
     var maskedEntries = newSeqOfCap[OverlayEntry](ov.entries.len)
     for e in ov.entries:
-      if isSecretKnob(s.data, e.key):
+      if isSecretKnob(s.core.data, e.key):
         var me = e
         me.val = maskKnobVal(e.val)
         maskedEntries.add(me)
       else:
         maskedEntries.add(e)
-    result.add(KnobOverlay(rank: ov.rank, name: ov.name, entries: maskedEntries))
+    masked.add(KnobOverlay(rank: ov.rank, name: ov.name, entries: maskedEntries))
+  return masked
 
 func deferredVal*[T](s: KnobSession[T], key: string): Opt[KnobVal] =
-  if not s.replay.deferredChildren.hasKey(key):
+  if not s.core.deferredChildren.hasKey(key):
     return Opt.none(KnobVal)
-  let rawVal = s.replay.deferredChildren.getOrDefault(key).val
-  if not isSecretKnob(s.data, key):
+  let rawVal = s.core.deferredChildren.getOrDefault(key).val
+  if not isSecretKnob(s.core.data, key):
     return Opt.some(rawVal)
   return Opt.some(maskKnobVal(rawVal))
 
 func source*[T](s: KnobSession[T], key: string): string =
-  if s.replay.sources.hasKey(key):
-    return s.replay.sources.getOrDefault(key)
-  if s.prov.hasKey(key):
-    return string(s.prov.getOrDefault(key))
+  if s.core.sources.hasKey(key):
+    return s.core.sources.getOrDefault(key)
+  if s.core.prov.hasKey(key):
+    return string(s.core.prov.getOrDefault(key))
   return "default"
 
+func formatSessionState*[T](s: KnobSession[T]): string =
+  if not s.fmtStateFn.isNil():
+    return s.fmtStateFn(s.core.data)
+  return formatKnobs(s.core.data)
+
+func collectSessionWireFields*[T](s: KnobSession[T]): seq[WireField] =
+  var rawFields: seq[WireField]
+  if not s.wireFieldsFn.isNil():
+    s.wireFieldsFn(s.core.data, rawFields)
+  else:
+    collectWireFields(s.core.data, rawFields)
+  if s.core.baseMetas.len == 0 and s.core.canonicalToWire.len == 0:
+    return rawFields
+  let metas = effectiveMetasWithProv(s.core.data, s.core.baseMetas, s.core.prov)
+  var allowed = initHashSet[string]()
+  for m in metas:
+    allowed.incl(m.name)
+  var filtered = newSeqOfCap[WireField](rawFields.len)
+  for f in rawFields:
+    if s.core.baseMetas.len > 0 and f.key notin allowed:
+      continue
+    var nf = f
+    nf.key = dispKey(s.core.canonicalToWire, f.key)
+    filtered.add(nf)
+  return filtered
+
 func `$`*[T](s: KnobSession[T]): string =
-  "KnobSession(state: " & formatKnobs(s.data) & ")"
+  return "KnobSession(state: " & formatSessionState(s) & ")"
 
 func explain*[T](s: KnobSession[T]): string =
   ## Renders every knob's effective value (`Secret[T]` self-redacts) and winning source.
-  let metas = effectiveMetasWithProv(s.data, s.replay.baseMetas, s.prov)
+  let metas = effectiveMetasWithProv(s.core.data, s.core.baseMetas, s.core.prov)
   var lines = newSeqOfCap[string](metas.len)
   for m in metas:
-    let valStr = readKnobStr(s.data, m.name).get("")
-    var line = m.name & "=" & valStr & " [" & s.source(m.name) & "]"
-    if s.replay.deferredChildren.hasKey(m.name):
+    let valStr =
+      if not s.readStrFn.isNil():
+        s.readStrFn(s.core.data, m.name).get("")
+      else:
+        readKnobStr(s.core.data, m.name).get("")
+    let label = dispKey(s.core.canonicalToWire, m.name)
+    var line = label & "=" & valStr & " [" & s.source(m.name) & "]"
+    if s.core.deferredChildren.hasKey(m.name):
       line.add(" (deferred: gate off)")
     lines.add(line)
   return lines.join("\n")
 
 proc updatePriv*[T](
     s: var KnobSession[T], fn: proc(st: var T) {.gcsafe, raises: [].}
-) =
-  ## Safely updates caller-owned `priv` fields on `s` without touching resolved knobs.
-  var tmp = s.data
+): Result[void, string] =
+  ## Transactionally updates `priv` fields and re-validates invariants before commit.
+  if not s.initialized:
+    return err("uninitialized KnobSession: construct via initSession")
+  var tmp = s.core.data
   fn(tmp)
-  copyPrivFields(s.data, tmp)
+  var cand = s.core.data
+  copyPrivFields(cand, tmp)
+  if not s.core.hasMissingRequired or runKnobInvariants(s.core.data).isOk():
+    ?runKnobInvariants(cand)
+  if not s.core.invariant.isNil():
+    ?s.core.invariant(cand)
+  s.core.data = cand
+  return ok()
 
 # --- Internal gate & law helpers ----------------------------------------------
 
 func formatEntrySource(ov: KnobOverlay, entry: OverlayEntry): string =
   if entry.source.len > 0:
-    $ov.rank & " (" & entry.source & ")"
-  elif ov.name.len > 0:
-    $ov.rank & " (" & ov.name & ")"
-  else:
-    $ov.rank
+    return $ov.rank & " (" & entry.source & ")"
+  if ov.name.len > 0:
+    return $ov.rank & " (" & ov.name & ")"
+  return $ov.rank
 
 func isGateChainOn*[T](state: T, parentOf: Table[string, string], key: string): bool =
   for anc in gateAncestors(parentOf, key):
@@ -283,13 +268,6 @@ func disabledGateAncestor[T](
       return anc
   return ""
 
-func seedOptGroupWithFallback[T](
-    obj: var T, baseObj, schemaBase: T, hasSchemaBase: bool, key: string
-) =
-  discard seedOptGroupFromBase(obj, baseObj, key)
-  if hasSchemaBase:
-    discard seedOptGroupFromBase(obj, schemaBase, key)
-
 func isExplicitlyFalse[T](
     obj: T, prov: KnobProvenance, deferred: Table[string, SourcedVal], key: string
 ): bool =
@@ -308,57 +286,76 @@ func isExplicitlyFalse[T](
   return v.isSome() and not v.get()
 
 type ImpliesClosure = object
-  effRank, derivedRank: Table[string, KnobRank]
-  effCause, derivedCause: Table[string, string]
+  activeSrc: HashSet[string]
+  derivedRank: Table[string, KnobRank]
+  derivedCause: Table[string, string]
+
+func isDeferredExplicitTrue(deferred: Table[string, SourcedVal], key: string): bool =
+  if not deferred.hasKey(key):
+    return false
+  let sv = deferred.getOrDefault(key)
+  if sv.source.len == 0 or sv.val.isSeq or sv.val.items.len != 1:
+    return false
+  let bRes = parseKnobScalar(bool, sv.val.items[0])
+  return bRes.isOk() and bRes.get()
 
 func computeImpliesClosure[T](
     p: CompiledPanel,
     obj: T,
     parentOf: Table[string, string],
-    prov: KnobProvenance,
+    origProv: KnobProvenance,
     deferred: Table[string, SourcedVal],
+    impliedTurnedOn: HashSet[string],
 ): ImpliesClosure =
-  for (srcKey, _) in p.implies:
-    if not isGateChainReady(obj, parentOf, deferred, srcKey):
-      continue
-    if readBoolKnob(obj, srcKey).get(false):
-      let r = prov.getOrDefault(srcKey, krDefault)
-      if not result.effRank.hasKey(srcKey) or
-          outranks(p.precedence, r, result.effRank.getOrDefault(srcKey)):
-        result.effRank[srcKey] = r
-        result.effCause[srcKey] = srcKey
+  var cl = ImpliesClosure(activeSrc: initHashSet[string]())
+  var adj: Table[string, seq[string]]
+  var roots: seq[string]
+  var seenRoot = initHashSet[string]()
+  for (srcKey, dstKey) in p.implies:
+    adj.mgetOrPut(srcKey, @[]).add(dstKey)
+    if srcKey notin seenRoot:
+      seenRoot.incl(srcKey)
+      if srcKey notin impliedTurnedOn and
+          isGateChainReady(obj, parentOf, deferred, srcKey) and
+          readBoolKnob(obj, srcKey).get(false):
+        roots.add(srcKey)
+        cl.activeSrc.incl(srcKey)
 
-  while true:
-    var progressed = false
-    for (srcKey, dstKey) in p.implies:
-      if not result.effRank.hasKey(srcKey):
-        continue
-      let r = result.effRank.getOrDefault(srcKey)
-      let cause = result.effCause.getOrDefault(srcKey, srcKey)
-      template bump(k: string) =
-        if not result.derivedRank.hasKey(k) or
-            outranks(p.precedence, r, result.derivedRank.getOrDefault(k)):
-          result.derivedRank[k] = r
-          result.derivedCause[k] = cause
-        if not result.effRank.hasKey(k) or
-            outranks(p.precedence, r, result.effRank.getOrDefault(k)):
-          result.effRank[k] = r
-          result.effCause[k] = cause
-          progressed = true
-      bump(dstKey)
-      for anc in gateAncestors(parentOf, dstKey):
-        bump(anc)
-    if not progressed:
-      break
+  for root in roots:
+    let r = origProv.getOrDefault(root, krDefault)
+    var visited = initHashSet[string]()
+    var stack = @[root]
+    visited.incl(root)
+    while stack.len > 0:
+      let u = stack.pop()
+      for dstKey in adj.getOrDefault(u):
+        template visitDerived(k: string) =
+          if not cl.derivedRank.hasKey(k) or
+              outranks(p.precedence, r, cl.derivedRank.getOrDefault(k)):
+            cl.derivedRank[k] = r
+            cl.derivedCause[k] = root
+          cl.activeSrc.incl(k)
+          if k notin visited:
+            visited.incl(k)
+            stack.add(k)
+
+        visitDerived(dstKey)
+        for anc in gateAncestors(parentOf, dstKey):
+          # Skip ancestors of `root` so a gated child cannot escalate its own gate rank.
+          if not isGateAncestor(parentOf, root, anc):
+            visitDerived(anc)
+  return cl
 
 func applyImpliesStep[T](
     p: CompiledPanel,
     obj: var T,
-    baseObj, schemaBase: T,
-    hasSchemaBase: bool,
+    baseObj: T,
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
+    origProv: KnobProvenance,
     prov: var KnobProvenance,
     deferred: var Table[string, SourcedVal],
+    impliedTurnedOn: var HashSet[string],
     sources: var Table[string, string],
     changed: var bool,
     checkConflicts: bool,
@@ -366,77 +363,84 @@ func applyImpliesStep[T](
   changed = false
   if p.implies.len == 0:
     return ok()
-  let cl = computeImpliesClosure(p, obj, parentOf, prov, deferred)
+  let cl = computeImpliesClosure(p, obj, parentOf, origProv, deferred, impliedTurnedOn)
 
   if checkConflicts:
     for (srcKey, dstKey) in p.implies:
-      if not cl.effRank.hasKey(srcKey):
+      if srcKey notin cl.activeSrc or not cl.derivedRank.hasKey(dstKey):
         continue
-      let targetRank =
-        cl.derivedRank.getOrDefault(dstKey, cl.effRank.getOrDefault(srcKey))
+      let targetRank = cl.derivedRank.getOrDefault(dstKey)
+      let cause = cl.derivedCause.getOrDefault(dstKey, srcKey)
       if isExplicitlyFalse(obj, prov, deferred, dstKey):
         let dstRank = prov.getOrDefault(dstKey, krDefault)
         if not outranks(p.precedence, targetRank, dstRank):
+          let dSrc = dispKey(keyMap, srcKey)
+          let dDst = dispKey(keyMap, dstKey)
           return err(
-            "'" & srcKey & "' implies '" & dstKey & "', which conflicts with '" & dstKey &
+            "'" & dSrc & "' implies '" & dDst & "', which conflicts with '" & dDst &
               "'=false (" & string(dstRank) & ")"
           )
       for anc in gateAncestors(parentOf, dstKey):
-        let ancEffRank = cl.derivedRank.getOrDefault(anc, targetRank)
+        if isGateAncestor(parentOf, cause, anc) or not cl.derivedRank.hasKey(anc):
+          continue
+        let ancEffRank = cl.derivedRank.getOrDefault(anc)
         if isExplicitlyFalse(obj, prov, deferred, anc):
           let ancRank = prov.getOrDefault(anc, krDefault)
           if not outranks(p.precedence, ancEffRank, ancRank):
+            let dSrc = dispKey(keyMap, srcKey)
+            let dDst = dispKey(keyMap, dstKey)
+            let dAnc = dispKey(keyMap, anc)
             return err(
-              "'" & srcKey & "' implies '" & dstKey & "', which conflicts with '" & anc &
+              "'" & dSrc & "' implies '" & dDst & "', which conflicts with '" & dAnc &
                 "'=false (" & string(ancRank) & ")"
             )
 
-  template isBlockedKey(k: string, r: KnobRank): bool =
-    isExplicitlyFalse(obj, prov, deferred, k) and
-      not outranks(p.precedence, r, prov.getOrDefault(k, krDefault))
-
   template applyImpliedKey(k: string, r: KnobRank, cause: string) =
-    let hadProv = prov.hasKey(k)
-    if not readBoolKnob(obj, k).get(false):
-      seedOptGroupWithFallback(obj, baseObj, schemaBase, hasSchemaBase, k)
-      discard setBoolKnob(obj, k, true)
-      changed = true
-    if not hadProv or outranks(p.precedence, r, prov.getOrDefault(k)):
-      prov[k] = r
-      sources[k] = string(r) & " (implied by " & cause & ")"
-      changed = true
-    if deferred.hasKey(k) and
-        (not hadProv or outranks(p.precedence, r, deferred.getOrDefault(k).rank)):
-      deferred.del(k)
-      changed = true
+    if not (
+      isExplicitlyFalse(obj, prov, deferred, k) and
+      not outranks(p.precedence, r, prov.getOrDefault(k, krDefault))
+    ):
+      let hadProv = prov.hasKey(k)
+      if not readBoolKnob(obj, k).get(false):
+        if not isDeferredExplicitTrue(deferred, k):
+          impliedTurnedOn.incl(k)
+        discard seedOptGroupFromBase(obj, baseObj, k)
+        discard setBoolKnob(obj, k, true)
+        changed = true
+      if not hadProv or outranks(p.precedence, r, prov.getOrDefault(k)):
+        prov[k] = r
+        sources[k] = string(r) & " (implied by " & dispKey(keyMap, cause) & ")"
+        changed = true
+      if deferred.hasKey(k) and
+          (not hadProv or outranks(p.precedence, r, deferred.getOrDefault(k).rank)):
+        deferred.del(k)
+        changed = true
 
   for (srcKey, dstKey) in p.implies:
-    if not cl.derivedRank.hasKey(dstKey):
+    if srcKey notin cl.activeSrc or not cl.derivedRank.hasKey(dstKey):
       continue
     let r = cl.derivedRank.getOrDefault(dstKey)
     let cause = cl.derivedCause.getOrDefault(dstKey, srcKey)
     let ancChain = gateAncestors(parentOf, dstKey)
-    var ancBlocked = false
     for idx in countdown(ancChain.len - 1, 0):
       let ak = ancChain[idx]
-      let ar = cl.derivedRank.getOrDefault(ak, r)
+      if not cl.derivedRank.hasKey(ak):
+        continue
+      let ar = cl.derivedRank.getOrDefault(ak)
       let ac = cl.derivedCause.getOrDefault(ak, cause)
-      if not checkConflicts and isBlockedKey(ak, ar):
-        ancBlocked = true
-        break
       applyImpliedKey(ak, ar, ac)
-    if not ancBlocked and (checkConflicts or not isBlockedKey(dstKey, r)):
+    if isGateChainOn(obj, parentOf, dstKey):
       applyImpliedKey(dstKey, r, cause)
   return ok()
 
 proc replayReadyDeferred[T](
     panel: CompiledPanel,
     obj: var T,
-    baseObj, schemaBase: T,
-    hasSchemaBase: bool,
+    baseObj: T,
     prov: KnobProvenance,
     deferred: var Table[string, SourcedVal],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
 ): Result[bool, string] =
   var anyReplayed = false
   while true:
@@ -448,22 +452,33 @@ proc replayReadyDeferred[T](
       break
     ready.sort(
       func (a, b: string): int =
-        cmp(knobGateDepth(parentOf, a), knobGateDepth(parentOf, b))
+        return cmp(knobGateDepth(parentOf, a), knobGateDepth(parentOf, b))
     )
     var progressed = false
     for ck in ready:
       if not isGateChainOn(obj, parentOf, ck):
         continue
       let sv = deferred.getOrDefault(ck)
-      if prov.hasKey(ck) and outranks(panel.precedence, prov.getOrDefault(ck), sv.rank):
+      # Skip deferred surface default (empty source) if an explicit overlay already won.
+      if sv.source.len == 0 and prov.hasKey(ck):
+        deferred.del(ck)
+        progressed = true
+        continue
+      if sv.source.len > 0 and prov.hasKey(ck) and
+          outranks(panel.precedence, prov.getOrDefault(ck), sv.rank):
         deferred.del(ck)
         progressed = true
         continue
       if not sv.val.isSeq and sv.val.items.len == 1:
         let bRes = parseKnobScalar(bool, sv.val.items[0])
         if bRes.isOk() and bRes.get():
-          seedOptGroupWithFallback(obj, baseObj, schemaBase, hasSchemaBase, ck)
-      if not ?obj.applySchemaKnob(ck, sv.val, displayKey = sv.source):
+          discard seedOptGroupFromBase(obj, baseObj, ck)
+      let shown =
+        if sv.source.len > 0:
+          sv.source
+        else:
+          dispKey(keyMap, ck)
+      if not ?obj.applySchemaKnob(ck, sv.val, displayKey = shown):
         return err("unknown deferred knob: '" & ck & "'")
       deferred.del(ck)
       progressed = true
@@ -475,14 +490,18 @@ proc replayReadyDeferred[T](
 proc stabilizeLawsAndReplay[T](
     panel: CompiledPanel,
     obj: var T,
-    baseObj, schemaBase: T,
-    hasSchemaBase: bool,
+    baseObj: T,
+    parentOf: Table[string, string],
+    keyMap: Table[string, string],
     prov: var KnobProvenance,
     deferred: var Table[string, SourcedVal],
     sources: var Table[string, string],
-    parentOf: Table[string, string],
-    checkImpliesConflicts = true,
 ): Result[void, string] =
+  # Deep-copy `prov` explicitly so `--mm:refc` `Table` shallow storage cannot alias.
+  var origProv = initTable[string, KnobRank](prov.len)
+  for k, v in prov.pairs():
+    origProv[k] = v
+  var impliedTurnedOn = initHashSet[string]()
   var guard =
     (deferred.len + panel.implies.len + panel.gates.len + 2) *
     max(1, panel.precedence.len)
@@ -491,28 +510,45 @@ proc stabilizeLawsAndReplay[T](
     guard.dec()
     var impChanged = false
     ?panel.applyImpliesStep(
-      obj, baseObj, schemaBase, hasSchemaBase, parentOf, prov, deferred, sources,
-      impChanged, checkConflicts = false,
+      obj,
+      baseObj,
+      parentOf,
+      keyMap,
+      origProv,
+      prov,
+      deferred,
+      impliedTurnedOn,
+      sources,
+      impChanged,
+      checkConflicts = false,
     )
-    let replayed = ?replayReadyDeferred(
-      panel, obj, baseObj, schemaBase, hasSchemaBase, prov, deferred, parentOf
-    )
+    let replayed =
+      ?replayReadyDeferred(panel, obj, baseObj, prov, deferred, parentOf, keyMap)
     if not impChanged and not replayed:
       converged = true
       break
   if not converged:
     return err("law resolution did not converge")
-  if checkImpliesConflicts:
-    var finalImpChanged = false
-    ?panel.applyImpliesStep(
-      obj, baseObj, schemaBase, hasSchemaBase, parentOf, prov, deferred, sources,
-      finalImpChanged, checkConflicts = true,
-    )
+  var finalImpChanged = false
+  ?panel.applyImpliesStep(
+    obj,
+    baseObj,
+    parentOf,
+    keyMap,
+    origProv,
+    prov,
+    deferred,
+    impliedTurnedOn,
+    sources,
+    finalImpChanged,
+    checkConflicts = true,
+  )
   return ok()
 
 func isKnobActive[T](
     obj: T,
     prov: KnobProvenance,
+    baseDefaultKeys: HashSet[string],
     parentOf: Table[string, string],
     deferred: Table[string, SourcedVal],
     key: string,
@@ -522,22 +558,32 @@ func isKnobActive[T](
     return false
   if isBool:
     return readBoolKnob(obj, key).get(false)
-  return isNonBoolKnobActive(obj, prov, key)
+  return isNonBoolKnobActive(obj, prov, baseDefaultKeys, key)
 
 func checkRequires[T](
     p: CompiledPanel,
     obj: T,
     prov: KnobProvenance,
+    baseDefaultKeys: HashSet[string],
     deferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
 ): Result[void, string] =
   for rule in p.requires:
-    if not isKnobActive(obj, prov, parentOf, deferred, rule.src, rule.srcIsBool):
+    if not isKnobActive(
+      obj, prov, baseDefaultKeys, parentOf, deferred, rule.src, rule.srcIsBool
+    ):
       continue
-    if not isKnobActive(obj, prov, parentOf, deferred, rule.dst, rule.dstIsBool):
+    if not isKnobActive(
+      obj, prov, baseDefaultKeys, parentOf, deferred, rule.dst, rule.dstIsBool
+    ):
+      let dSrc = dispKey(keyMap, rule.src)
+      let dDst = dispKey(keyMap, rule.dst)
       return err(
-        if rule.msg.len > 0: rule.msg
-        else: "'" & rule.src & "' requires '" & rule.dst & "'"
+        if rule.msg.len > 0:
+          rule.msg
+        else:
+          "'" & dSrc & "' requires '" & dDst & "'"
       )
   return ok()
 
@@ -545,17 +591,27 @@ func checkConflicts[T](
     p: CompiledPanel,
     obj: T,
     prov: KnobProvenance,
+    baseDefaultKeys: HashSet[string],
     deferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
 ): Result[void, string] =
   if p.conflicts.len == 0:
     return ok()
   for rule in p.conflicts:
-    if isKnobActive(obj, prov, parentOf, deferred, rule.a, rule.aIsBool) and
-        isKnobActive(obj, prov, parentOf, deferred, rule.b, rule.bIsBool):
+    if isKnobActive(
+      obj, prov, baseDefaultKeys, parentOf, deferred, rule.a, rule.aIsBool
+    ) and
+        isKnobActive(
+          obj, prov, baseDefaultKeys, parentOf, deferred, rule.b, rule.bIsBool
+        ):
+      let dA = dispKey(keyMap, rule.a)
+      let dB = dispKey(keyMap, rule.b)
       return err(
-        if rule.msg.len > 0: rule.msg
-        else: "'" & rule.a & "' conflicts with '" & rule.b & "'"
+        if rule.msg.len > 0:
+          rule.msg
+        else:
+          "'" & dA & "' conflicts with '" & dB & "'"
       )
   return ok()
 
@@ -565,6 +621,7 @@ func collectGateNotices[T](
     obj: T,
     prov: KnobProvenance,
     deferred: Table[string, SourcedVal],
+    keyMap: Table[string, string],
 ): seq[KnobNotice] =
   let metaParent = panelGateParentMap(panel, metas)
   var parentIdx: Table[string, int]
@@ -596,41 +653,53 @@ func collectGateNotices[T](
           continue
       elif readKnobStr(obj, m.name).get("") == "[]":
         continue
+    let dKey = dispKey(keyMap, m.name)
+    let dGate = dispKey(keyMap, offParent)
     let n = KnobNotice(
-      level: KnobNoticeLevel.knWarn,
       kind: KnobNoticeKind.nkGateIgnored,
-      key: m.name,
-      reason: "ignored because gate '" & offParent & "' is not enabled",
-      detail: offParent,
+      key: dKey,
+      reason: "ignored because gate '" & dGate & "' is not enabled",
+      detail: dGate,
     )
     if parentIdx.hasKey(offParent):
       byParent[parentIdx.getOrDefault(offParent)].add(n)
     else:
       extra.add(n)
+  var collected: seq[KnobNotice]
   for bucket in byParent:
-    result.add(bucket)
-  result.add(extra)
+    collected.add(bucket)
+  collected.add(extra)
+  return collected
 
 func joinBucketSources(buckets: openArray[PrependBucket]): string =
   var parts: seq[string]
   for b in buckets:
-    let lbl = if b.source.len > 0: b.source else: $b.rank
+    let lbl =
+      if b.source.len > 0:
+        b.source
+      else:
+        $b.rank
     if lbl notin parts:
       parts.add(lbl)
   return parts.join(" + ")
 
-func formatMandatoryProbeErr(entry: OverlayEntry, probe: KnobProbeResult): string =
+func formatMandatoryProbeErr(
+    entry: OverlayEntry, probe: KnobProbeResult, keyMap: Table[string, string]
+): string =
   if entry.mandatoryMsg.len > 0:
     return entry.mandatoryMsg
+  let dKey = dispKey(keyMap, entry.key)
   return
-    "overlay mandates '" & entry.key & "=" & probe.valStr & "' (cannot override with '" &
+    "overlay mandates '" & dKey & "=" & probe.valStr & "' (cannot override with '" &
     probe.curStr & "')"
 
 proc checkActiveRequired[T](
     effMetas: openArray[KnobMeta],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
     obj: T,
     prov: KnobProvenance,
+    baseDefaultKeys: HashSet[string],
     requiredMsgs: Table[string, string],
     forbiddenKeys: openArray[string],
 ): Result[void, string] =
@@ -647,10 +716,16 @@ proc checkActiveRequired[T](
       if knobHasEmptySentinel(obj, m.name):
         isFieldRequiredEmpty(obj, m.name)
       else:
-        not prov.hasKey(m.name)
+        not prov.hasKey(m.name) and m.name notin baseDefaultKeys
     if missing:
       let msg = requiredMsgs.getOrDefault(m.name)
-      return err(if msg.len > 0: msg else: "missing required knob: '" & m.name & "'")
+      let dKey = dispKey(keyMap, m.name)
+      return err(
+        if msg.len > 0:
+          msg
+        else:
+          "missing required knob: '" & dKey & "'"
+      )
   return ok()
 
 # --- Single unified Layer 1 resolution engine ---------------------------------
@@ -659,99 +734,37 @@ type MergedOverlayState = object
   values: Table[string, SourcedVal]
   sources: Table[string, string]
   prependBuckets: Table[string, seq[PrependBucket]]
-  mandatoryPrependRank: Table[string, KnobRank]
 
 proc mergeRankedOverlays[T](
     panel: CompiledPanel,
     effBaseState: T,
     sortedOverlays: openArray[KnobOverlay],
-    strictMandatory = true,
+    keyMap: Table[string, string],
 ): Result[MergedOverlayState, string] =
-  ## Step 1: Merge winning explicit values & ranked `prepend` buckets across all ranks.
-  ## Pre-scans mandatory `prepend` entries so merging is strictly order-independent.
+  ## Step 1: Merge winning explicit scalar values and ranked `prepend` buckets.
+  ## Step 4 enforces `mandatory` postconditions on final scalars and `prepend` lists.
   var merged: MergedOverlayState
-  var mandPrependEntry = initTable[string, OverlayEntry]()
-
   for rank in panel.precedence:
     for ov in sortedOverlays:
-      if not sameRank(ov.rank, rank):
+      if ov.rank != rank:
         continue
       for entry in ov.entries:
-        if entry.key notin panel.prependKeys:
-          continue
-        let shownKey = if entry.source.len > 0: entry.source else: entry.key
-        if not entry.val.isSeq:
-          return err("invalid value for '" & shownKey & "': expected array")
-        if not ?validateKnobVal(
-          effBaseState, entry.key, entry.val, displayKey = shownKey
-        ):
-          return err("unknown overlay knob: '" & entry.key & "'")
-        if entry.mandatory:
-          if not mandPrependEntry.hasKey(entry.key):
-            mandPrependEntry[entry.key] = entry
-            merged.mandatoryPrependRank[entry.key] = ov.rank
-          elif strictMandatory:
-            let existingMand = mandPrependEntry.getOrDefault(entry.key)
-            let cmpRes = ?compareTwoKnobVals(
-              effBaseState,
-              entry.key,
-              existingMand.val,
-              entry.val,
-              displayKey = shownKey,
-            )
-            if cmpRes.differs:
-              return err(formatMandatoryProbeErr(entry, cmpRes))
-
-  var mandPrependConflict = initHashSet[string]()
-  if not strictMandatory and mandPrependEntry.len > 0:
-    for rank in panel.precedence:
-      for ov in sortedOverlays:
-        if not sameRank(ov.rank, rank):
-          continue
-        for entry in ov.entries:
-          if entry.key in mandPrependEntry and entry.key notin mandPrependConflict:
-            let mandEntry = mandPrependEntry.getOrDefault(entry.key)
-            let shownKey = if entry.source.len > 0: entry.source else: entry.key
-            let cmpRes = ?compareTwoKnobVals(
-              effBaseState,
-              entry.key,
-              entry.val,
-              mandEntry.val,
-              displayKey = shownKey,
-            )
-            if cmpRes.differs:
-              mandPrependConflict.incl(entry.key)
-
-  var mandBucketAdded = initHashSet[string]()
-  for rank in panel.precedence:
-    for ov in sortedOverlays:
-      if not sameRank(ov.rank, rank):
-        continue
-      for entry in ov.entries:
-        let shownKey = if entry.source.len > 0: entry.source else: entry.key
+        let shownKey =
+          if entry.source.len > 0:
+            entry.source
+          else:
+            dispKey(keyMap, entry.key)
         let srcLabel = formatEntrySource(ov, entry)
         if entry.key in panel.prependKeys:
-          if mandPrependEntry.hasKey(entry.key) and entry.key notin mandPrependConflict:
-            let mandEntry = mandPrependEntry.getOrDefault(entry.key)
-            if strictMandatory:
-              let cmpRes = ?compareTwoKnobVals(
-                effBaseState,
-                entry.key,
-                entry.val,
-                mandEntry.val,
-                displayKey = shownKey,
-              )
-              if cmpRes.differs:
-                return err(formatMandatoryProbeErr(mandEntry, cmpRes))
-            if entry.key notin mandBucketAdded:
-              mandBucketAdded.incl(entry.key)
-              merged.prependBuckets.mgetOrPut(entry.key, @[]).add(
-                (ov.rank, srcLabel, mandEntry.val)
-              )
-          else:
-            merged.prependBuckets.mgetOrPut(entry.key, @[]).add(
-              (ov.rank, srcLabel, entry.val)
-            )
+          if not entry.val.isSeq:
+            return err("invalid value for '" & shownKey & "': expected array")
+          if not ?validateKnobVal(
+            effBaseState, entry.key, entry.val, displayKey = shownKey
+          ):
+            return err("unknown overlay knob: '" & entry.key & "'")
+          merged.prependBuckets.mgetOrPut(entry.key, @[]).add(
+            (ov.rank, srcLabel, entry.val)
+          )
         elif not merged.values.hasKey(entry.key) or
             not outranks(
               panel.precedence, merged.values.getOrDefault(entry.key).rank, ov.rank
@@ -766,28 +779,64 @@ proc mergeRankedOverlays[T](
     var items: seq[KnobScalar]
     for b in buckets:
       items.add(b.val.items)
-    merged.values[k] = SourcedVal(source: k, rank: buckets[0].rank, val: knobSeq(items))
+    merged.values[k] =
+      SourcedVal(source: dispKey(keyMap, k), rank: buckets[0].rank, val: knobSeq(items))
     merged.sources[k] = joinBucketSources(buckets)
   return ok(merged)
 
 proc applyMergedByGateDepth[T](
     nextObj: var T,
-    effBaseState, schemaBase: T,
-    hasSchemaBase: bool,
+    surfBase: var T,
+    surfaceDefaults: openArray[OverlayEntry],
     merged: MergedOverlayState,
-    baseDefaults: openArray[tuple[key, val: string]],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
     nextProv: var KnobProvenance,
     nextDeferred: var Table[string, SourcedVal],
     nextSources: var Table[string, string],
+    baseDefaultKeys: var HashSet[string],
 ): Result[void, string] =
-  ## Step 2: Apply merged explicit values in gate-depth order and queue base defaults.
+  ## Step 2: Apply surface defaults and explicit values by gate depth, parking kids.
+  var defOrder = newSeqOfCap[tuple[depth, idx: int]](surfaceDefaults.len)
+  for i in 0 ..< surfaceDefaults.len:
+    defOrder.add((knobGateDepth(parentOf, surfaceDefaults[i].key), i))
+  defOrder.sort(
+    func (a, b: tuple[depth, idx: int]): int =
+      let c = cmp(a.depth, b.depth)
+      if c != 0:
+        return c
+      return cmp(a.idx, b.idx)
+  )
+  for item in defOrder:
+    let de = surfaceDefaults[item.idx]
+    let shownDef = dispKey(keyMap, de.key)
+    if not isDisabledOptGroupChild(nextObj, de.key):
+      var isFalseOptGroupToggle = false
+      if not de.val.isSeq and de.val.items.len == 1:
+        let bRes = parseKnobScalar(bool, de.val.items[0])
+        if bRes.isOk():
+          if bRes.get():
+            discard seedOptGroupFromBase(nextObj, surfBase, de.key)
+          elif isOptGroupToggle(nextObj, de.key):
+            isFalseOptGroupToggle = true
+      if not ?nextObj.applySchemaKnob(de.key, de.val, displayKey = shownDef):
+        return err("unknown default knob: '" & de.key & "'")
+      # Keep optGroup defaults in `surfBase` when a surface defaults its toggle off.
+      if not isFalseOptGroupToggle:
+        discard ?surfBase.applySchemaKnob(de.key, de.val, displayKey = shownDef)
+      baseDefaultKeys.incl(de.key)
+    else:
+      if not ?validateKnobVal(nextObj, de.key, de.val, displayKey = shownDef):
+        return err("unknown default knob: '" & de.key & "'")
+      # Empty `source` marks a deferred surface default rather than an overlay.
+      nextDeferred[de.key] = SourcedVal(source: "", rank: krDefault, val: de.val)
+
   var orderedKeys = newSeqOfCap[string](merged.values.len)
   for k in merged.values.keys():
     orderedKeys.add(k)
   orderedKeys.sort(
     func (a, b: string): int =
-      cmp(knobGateDepth(parentOf, a), knobGateDepth(parentOf, b))
+      return cmp(knobGateDepth(parentOf, a), knobGateDepth(parentOf, b))
   )
 
   for k in orderedKeys:
@@ -796,7 +845,7 @@ proc applyMergedByGateDepth[T](
       if not sv.val.isSeq and sv.val.items.len == 1:
         let bRes = parseKnobScalar(bool, sv.val.items[0])
         if bRes.isOk() and bRes.get():
-          seedOptGroupWithFallback(nextObj, effBaseState, schemaBase, hasSchemaBase, k)
+          discard seedOptGroupFromBase(nextObj, surfBase, k)
       if not ?nextObj.applySchemaKnob(k, sv.val, displayKey = sv.source):
         return err("unknown overlay knob: '" & k & "'")
       nextDeferred.del(k)
@@ -806,82 +855,62 @@ proc applyMergedByGateDepth[T](
       nextDeferred[k] = sv
     nextProv[k] = sv.rank
     nextSources[k] = merged.sources.getOrDefault(k, string(sv.rank))
-
-  for (dk, dv) in baseDefaults:
-    if not merged.values.hasKey(dk) and not nextDeferred.hasKey(dk):
-      nextDeferred[dk] =
-        SourcedVal(source: dk, rank: krDefault, val: knobVal(knobRaw(dv)))
   return ok()
 
 proc verifyMandatoryAndNotices[T](
     panel: CompiledPanel,
     sortedOverlays: openArray[KnobOverlay],
     prependBuckets: Table[string, seq[PrependBucket]],
-    mandatoryPrependRank: Table[string, KnobRank],
-    nextObj, effBaseState, schemaBase: T,
-    hasSchemaBase: bool,
+    nextObj, effBaseState: T,
     nextProv: KnobProvenance,
+    nextSources: Table[string, string],
     nextDeferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
+    keyMap: Table[string, string],
     nextNotices: var seq[KnobNotice],
-    enforceMandatory = true,
 ): Result[void, string] =
-  ## Step 4: Validate all entries (zero struct copies), enforce mandatory postconditions,
-  ## and emit structured override notices.
+  ## Step 4: Validate entries, enforce `mandatory` locks, and emit `nkShadowed` notices.
   for ov in sortedOverlays:
     for entry in ov.entries:
-      let shownKey = if entry.source.len > 0: entry.source else: entry.key
+      let shownKey =
+        if entry.source.len > 0:
+          entry.source
+        else:
+          dispKey(keyMap, entry.key)
       if entry.key in panel.prependKeys:
         if entry.mandatory:
-          if enforceMandatory:
-            let offAnc = disabledGateAncestor(nextObj, parentOf, entry.key)
-            if offAnc.len > 0:
-              return err(
-                if entry.mandatoryMsg.len > 0: entry.mandatoryMsg
-                else:
-                  "mandatory knob '" & entry.key & "' is disabled because '" & offAnc &
-                    "' is not enabled"
-              )
-            var finalItems: seq[KnobScalar]
-            for b in prependBuckets.getOrDefault(entry.key):
-              finalItems.add(b.val.items)
-            let cmpRes = ?compareTwoKnobVals(
-              nextObj, entry.key, knobSeq(finalItems), entry.val, displayKey = shownKey
+          let offAnc = disabledGateAncestor(nextObj, parentOf, entry.key)
+          if offAnc.len > 0:
+            let dKey = dispKey(keyMap, entry.key)
+            let dAnc = dispKey(keyMap, offAnc)
+            return err(
+              if entry.mandatoryMsg.len > 0:
+                entry.mandatoryMsg
+              else:
+                "mandatory knob '" & dKey & "' is disabled because '" & dAnc &
+                  "' is not enabled"
             )
-            if not cmpRes.found:
-              return err("unknown overlay knob: '" & entry.key & "'")
-            if cmpRes.differs:
-              return err(formatMandatoryProbeErr(entry, cmpRes))
-        elif enforceMandatory and entry.overrideMsg.len > 0 and
-            mandatoryPrependRank.hasKey(entry.key) and
-            outranks(
-              panel.precedence, mandatoryPrependRank.getOrDefault(entry.key), ov.rank
-            ):
           var finalItems: seq[KnobScalar]
           for b in prependBuckets.getOrDefault(entry.key):
             finalItems.add(b.val.items)
           let cmpRes = ?compareTwoKnobVals(
             nextObj, entry.key, knobSeq(finalItems), entry.val, displayKey = shownKey
           )
-          if cmpRes.found and cmpRes.differs:
-            nextNotices.add(
-              KnobNotice(
-                level: entry.overrideLevel,
-                kind: KnobNoticeKind.nkShadowed,
-                key: entry.key,
-                reason: entry.overrideMsg,
-                detail: "used=" & cmpRes.curStr & " discarded=" & cmpRes.valStr,
-              )
-            )
+          if not cmpRes.found:
+            return err("unknown overlay knob: '" & entry.key & "'")
+          if cmpRes.differs:
+            return err(formatMandatoryProbeErr(entry, cmpRes, keyMap))
         continue
 
       let hasDef = nextDeferred.hasKey(entry.key)
-      let defVal = if hasDef: nextDeferred.getOrDefault(entry.key).val else: KnobVal()
+      let defVal =
+        if hasDef:
+          nextDeferred.getOrDefault(entry.key).val
+        else:
+          KnobVal()
       let probe = ?probeLiveKnobVal(
         nextObj,
         effBaseState,
-        schemaBase,
-        hasSchemaBase,
         entry.key,
         entry.val,
         hasDef,
@@ -890,27 +919,31 @@ proc verifyMandatoryAndNotices[T](
       )
       if not probe.found:
         return err("unknown overlay knob: '" & entry.key & "'")
-      if enforceMandatory and entry.mandatory:
+      if entry.mandatory:
         let offAnc = disabledGateAncestor(nextObj, parentOf, entry.key)
         if offAnc.len > 0 and not probe.parsedFalse:
+          let dKey = dispKey(keyMap, entry.key)
+          let dAnc = dispKey(keyMap, offAnc)
           return err(
-            if entry.mandatoryMsg.len > 0: entry.mandatoryMsg
+            if entry.mandatoryMsg.len > 0:
+              entry.mandatoryMsg
             else:
-              "mandatory knob '" & entry.key & "' is disabled because '" & offAnc &
+              "mandatory knob '" & dKey & "' is disabled because '" & dAnc &
                 "' is not enabled"
           )
         if offAnc.len == 0 and probe.differs:
-          return err(formatMandatoryProbeErr(entry, probe))
+          return err(formatMandatoryProbeErr(entry, probe, keyMap))
       let hasHigher =
         nextProv.hasKey(entry.key) and
         outranks(panel.precedence, nextProv.getOrDefault(entry.key), ov.rank)
-      if hasHigher and probe.differs and entry.overrideMsg.len > 0:
+      if hasHigher and probe.differs:
+        let winSource =
+          nextSources.getOrDefault(entry.key, string(nextProv.getOrDefault(entry.key)))
         nextNotices.add(
           KnobNotice(
-            level: entry.overrideLevel,
             kind: KnobNoticeKind.nkShadowed,
-            key: entry.key,
-            reason: entry.overrideMsg,
+            key: dispKey(keyMap, entry.key),
+            reason: "overridden by " & winSource,
             detail: "used=" & probe.curStr & " discarded=" & probe.valStr,
           )
         )
@@ -918,123 +951,148 @@ proc verifyMandatoryAndNotices[T](
 
 proc resolveSession[T](
     panel: CompiledPanel,
-    session: var KnobSession[T],
+    core: var KnobSessionCore[T],
     candidateOverlays: seq[KnobOverlay],
     invariant: KnobInvariant[T] = nil,
     validate = true,
     checkRequired = true,
-    strictConstraints = true,
+    isInit = false,
 ): Result[void, string] =
   for ov in candidateOverlays:
     if not hasRank(panel.precedence, ov.rank):
-      return
-        err("overlay rank '" & string(ov.rank) & "' is not declared in panel precedence")
+      return err(
+        "overlay rank '" & string(ov.rank) & "' is not declared in panel precedence"
+      )
 
-  let effBaseState = session.replay.baseState
+  let effBaseState = core.baseState
   let effMetas =
-    if session.replay.baseMetas.len > 0: session.replay.baseMetas
-    else: schemaMetas(effBaseState)
+    if core.baseMetas.len > 0:
+      core.baseMetas
+    else:
+      schemaMetas(effBaseState)
   let parentOf = panelGateParentMap(panel, effMetas)
+  let keyMap = core.canonicalToWire
 
   var sortedOverlays = candidateOverlays
   sortedOverlays.sort(
     func (a, b: KnobOverlay): int =
-      cmp(rankIndex(panel.precedence, a.rank), rankIndex(panel.precedence, b.rank))
+      return
+        cmp(rankIndex(panel.precedence, a.rank), rankIndex(panel.precedence, b.rank))
   )
 
   # Step 1: Merge winning explicit values & ranked `prepend` buckets.
-  let merged = ?mergeRankedOverlays(
-    panel, effBaseState, sortedOverlays, strictMandatory = strictConstraints
-  )
+  let merged = ?mergeRankedOverlays(panel, effBaseState, sortedOverlays, keyMap)
 
-  # Step 2: Apply merged explicit values in gate-depth order.
+  # Step 2: Apply surface defaults and merged explicit values in gate-depth order.
   var
     nextObj = effBaseState
+    surfBase = effBaseState
     nextProv = initTable[string, KnobRank]()
     nextDeferred = initTable[string, SourcedVal]()
-    nextNotices = session.replay.baseNotices
+    nextNotices = core.baseNotices
     nextSources = initTable[string, string]()
+    baseDefaultKeys = initHashSet[string]()
   ?applyMergedByGateDepth(
-    nextObj,
-    effBaseState,
-    session.replay.schemaBaseState,
-    session.replay.hasSchemaBase,
-    merged,
-    session.replay.baseDefaults,
-    parentOf,
-    nextProv,
-    nextDeferred,
-    nextSources,
+    nextObj, surfBase, core.surfaceDefaults, merged, parentOf, keyMap, nextProv,
+    nextDeferred, nextSources, baseDefaultKeys,
   )
 
   # Step 3: Run implications and deferred replay to full fixpoint.
   ?stabilizeLawsAndReplay(
-    panel,
-    nextObj,
-    effBaseState,
-    session.replay.schemaBaseState,
-    session.replay.hasSchemaBase,
-    nextProv,
-    nextDeferred,
-    nextSources,
-    parentOf,
-    checkImpliesConflicts = strictConstraints,
+    panel, nextObj, surfBase, parentOf, keyMap, nextProv, nextDeferred, nextSources
   )
 
-  # Step 4: Validate all entries, check mandatory postconditions, and collect notices.
+  # Track surface defaults that replayed when a gate opened during Step 3.
+  for de in core.surfaceDefaults:
+    if not nextDeferred.hasKey(de.key) and isGateChainOn(nextObj, parentOf, de.key):
+      baseDefaultKeys.incl(de.key)
+
+  # Step 4: Validate entries, enforce mandatory locks, and emit shadow notices.
   ?verifyMandatoryAndNotices(
-    panel,
-    sortedOverlays,
-    merged.prependBuckets,
-    merged.mandatoryPrependRank,
-    nextObj,
-    effBaseState,
-    session.replay.schemaBaseState,
-    session.replay.hasSchemaBase,
-    nextProv,
-    nextDeferred,
-    parentOf,
-    nextNotices,
-    enforceMandatory = strictConstraints,
+    panel, sortedOverlays, merged.prependBuckets, nextObj, effBaseState, nextProv,
+    nextSources, nextDeferred, parentOf, keyMap, nextNotices,
   )
 
-  # Step 5: Strip un-provenanced defaults, copy priv fields, check laws & invariants.
+  # Step 5: Strip deferred defaults, copy priv fields, and check laws and invariants.
   var cleanDeferred = initTable[string, SourcedVal]()
   for dk, sv in nextDeferred.pairs():
     if nextProv.hasKey(dk):
       cleanDeferred[dk] = sv
 
-  copyPrivFields(nextObj, session.data)
+  copyPrivFields(nextObj, core.data)
+  let reqRes = checkActiveRequired(
+    effMetas, parentOf, keyMap, nextObj, nextProv, baseDefaultKeys,
+    core.baseRequiredMsgs, core.baseForbiddenKeys,
+  )
   if validate:
-    let reqRes = checkActiveRequired(
-      effMetas,
-      parentOf,
-      nextObj,
-      nextProv,
-      session.replay.baseRequiredMsgs,
-      session.replay.baseForbiddenKeys,
-    )
     if checkRequired:
       ?reqRes
-    ?panel.checkRequires(nextObj, nextProv, cleanDeferred, parentOf)
-    ?panel.checkConflicts(nextObj, nextProv, cleanDeferred, parentOf)
-    if checkRequired or reqRes.isOk():
+    ?panel.checkRequires(
+      nextObj, nextProv, baseDefaultKeys, cleanDeferred, parentOf, keyMap
+    )
+    ?panel.checkConflicts(
+      nextObj, nextProv, baseDefaultKeys, cleanDeferred, parentOf, keyMap
+    )
+    # Defer struct `check` only on `initSession` while a required knob is missing.
+    # Every `apply`, `retract`, and `verify` with `validate = true` always runs checks.
+    if not isInit or reqRes.isOk():
       ?runKnobInvariants(nextObj)
-      if session.replay.invariant != nil:
-        ?session.replay.invariant(nextObj)
-      if invariant != nil and invariant != session.replay.invariant:
-        ?invariant(nextObj)
+    if not core.invariant.isNil():
+      ?core.invariant(nextObj)
+    if not invariant.isNil() and invariant != core.invariant:
+      ?invariant(nextObj)
 
   let noticeMetas = effectiveMetasWithProv(nextObj, effMetas, nextProv)
-  nextNotices.add(panel.collectGateNotices(noticeMetas, nextObj, nextProv, cleanDeferred))
+  nextNotices.add(
+    panel.collectGateNotices(noticeMetas, nextObj, nextProv, cleanDeferred, keyMap)
+  )
 
-  session.data = nextObj
-  session.prov = nextProv
-  session.notic = nextNotices
-  session.replay.deferredChildren = cleanDeferred
-  session.replay.sources = nextSources
-  session.replay.appliedOverlays = candidateOverlays
+  core.data = nextObj
+  core.prov = nextProv
+  core.notic = nextNotices
+  core.deferredChildren = cleanDeferred
+  core.sources = nextSources
+  core.appliedOverlays = candidateOverlays
+  core.hasMissingRequired = reqRes.isErr()
   return ok()
+
+proc resolveSessionDispatch[T](
+    panel: CompiledPanel,
+    core: var KnobSessionCore[T],
+    candidateOverlays: seq[KnobOverlay],
+    invariant: KnobInvariant[T],
+    validate: bool,
+    checkRequired: bool,
+    isInit: bool,
+): Result[void, string] {.nimcall, gcsafe, raises: [].} =
+  mixin parseKnobScalar, `$`
+  return resolveSession(
+    panel,
+    core,
+    candidateOverlays,
+    invariant = invariant,
+    validate = validate,
+    checkRequired = checkRequired,
+    isInit = isInit,
+  )
+
+func formatKnobsDispatch[T](
+    obj: T
+): string {.nimcall, noSideEffect, gcsafe, raises: [].} =
+  mixin `$`
+  return formatKnobs(obj)
+
+func readKnobStrDispatch[T](
+    obj: T, key: string
+): Opt[string] {.nimcall, noSideEffect, gcsafe, raises: [].} =
+  mixin `$`
+  return readKnobStr(obj, key)
+
+func collectWireFieldsDispatch[T](
+    obj: T, fields: var seq[WireField]
+) {.nimcall, noSideEffect, gcsafe, raises: [].} =
+  mixin `$`, toKnobScalar
+  collectWireFields(obj, fields)
 
 # --- Public Layer 1 session lifecycle (`initSession`, `apply`, `retract`, `verify`) ---
 
@@ -1045,36 +1103,39 @@ proc initSurfaceSession*[T](
     invariant: KnobInvariant[T] = nil,
     validate = true,
     baseNotices: openArray[KnobNotice] = @[],
-    baseDefaults: openArray[tuple[key, val: string]] = @[],
+    surfaceDefaults: openArray[OverlayEntry] = @[],
     baseRequiredMsgs: Table[string, string] = initTable[string, string](),
     baseForbiddenKeys: openArray[string] = @[],
-    schemaBaseState: T = default(T),
-    hasSchemaBase = false,
+    canonicalToWire: Table[string, string] = initTable[string, string](),
 ): Result[KnobSession[T], string] =
   ## Internal Layer 2 entry point constructing a `KnobSession[T]` with surface metadata.
+  let effMetas =
+    if metas.len > 0:
+      @metas
+    elif panel.allMetas.len > 0:
+      panel.allMetas
+    else:
+      schemaMetas(baseState)
   var session = KnobSession[T](
-    data: baseState,
-    replay: KnobReplayLedger[T](
-      initialized: true,
+    initialized: true,
+    panel: panel,
+    resolveFn: resolveSessionDispatch[T],
+    fmtStateFn: formatKnobsDispatch[T],
+    readStrFn: readKnobStrDispatch[T],
+    wireFieldsFn: collectWireFieldsDispatch[T],
+    core: KnobSessionCore[T](
+      data: baseState,
       baseState: baseState,
-      schemaBaseState: schemaBaseState,
-      hasSchemaBase: hasSchemaBase,
-      baseMetas: (if metas.len > 0: @metas else: schemaMetas(baseState)),
+      baseMetas: effMetas,
       baseNotices: @baseNotices,
-      baseDefaults: @baseDefaults,
+      surfaceDefaults: @surfaceDefaults,
       baseRequiredMsgs: baseRequiredMsgs,
       baseForbiddenKeys: @baseForbiddenKeys,
+      canonicalToWire: canonicalToWire,
       invariant: invariant,
     ),
   )
-  ?resolveSession(
-    panel,
-    session,
-    @[],
-    invariant = invariant,
-    validate = validate,
-    checkRequired = false,
-  )
+  ?session.resolveFn(panel, session.core, @[], invariant, validate, false, true)
   return ok(session)
 
 proc initSession*[T](
@@ -1085,8 +1146,65 @@ proc initSession*[T](
     validate = true,
 ): Result[KnobSession[T], string] =
   ## Initializes a pure Layer 1 `KnobSession[T]` with stabilized defaults.
-  initSurfaceSession(
+  return initSurfaceSession(
     panel, baseState, metas = metas, invariant = invariant, validate = validate
+  )
+
+proc applyOverlaysImpl[T](
+    panel: CompiledPanel,
+    session: var KnobSession[T],
+    overlays: openArray[KnobOverlay],
+    invariant: KnobInvariant[T],
+    validate: bool,
+    checkRequired: bool,
+): Result[void, string] =
+  if not session.initialized:
+    return err("uninitialized KnobSession: construct via initSession")
+  if panel != session.panel:
+    return err("panel mismatch: session was initialized with a different panel")
+  var nextApplied = session.core.appliedOverlays
+  for ov in overlays:
+    var replacedIdx = -1
+    if ov.name.len > 0:
+      for i in 0 ..< nextApplied.len:
+        if nextApplied[i].rank == ov.rank and nextApplied[i].name == ov.name:
+          replacedIdx = i
+          break
+    if replacedIdx >= 0:
+      nextApplied[replacedIdx] = ov
+    else:
+      nextApplied.add(ov)
+  return session.resolveFn(
+    panel, session.core, nextApplied, invariant, validate, checkRequired, false
+  )
+
+proc apply*[T](
+    session: var KnobSession[T],
+    overlays: openArray[KnobOverlay],
+    invariant: KnobInvariant[T] = nil,
+    validate = true,
+    checkRequired = true,
+): Result[void, string] =
+  ## Transactionally applies one or more `KnobOverlay`s onto `session`.
+  if not session.initialized:
+    return err("uninitialized KnobSession: construct via initSession")
+  return applyOverlaysImpl(
+    session.panel, session, overlays, invariant, validate, checkRequired
+  )
+
+proc apply*[T](
+    session: var KnobSession[T],
+    overlay: KnobOverlay,
+    invariant: KnobInvariant[T] = nil,
+    validate = true,
+    checkRequired = true,
+): Result[void, string] =
+  return apply(
+    session,
+    [overlay],
+    invariant = invariant,
+    validate = validate,
+    checkRequired = checkRequired,
   )
 
 proc apply*[T](
@@ -1097,29 +1215,8 @@ proc apply*[T](
     validate = true,
     checkRequired = true,
 ): Result[void, string] =
-  ## Transactionally applies one or more `KnobOverlay`s onto `session`.
-  if not session.replay.initialized:
-    return err("uninitialized KnobSession: construct via initSession")
-  var nextApplied = session.replay.appliedOverlays
-  for ov in overlays:
-    var replacedIdx = -1
-    if ov.name.len > 0:
-      for i in 0 ..< nextApplied.len:
-        if sameRank(nextApplied[i].rank, ov.rank) and nextApplied[i].name == ov.name:
-          replacedIdx = i
-          break
-    if replacedIdx >= 0:
-      nextApplied[replacedIdx] = ov
-    else:
-      nextApplied.add(ov)
-  resolveSession(
-    panel,
-    session,
-    nextApplied,
-    invariant = invariant,
-    validate = validate,
-    checkRequired = checkRequired,
-  )
+  ## Transactionally applies `overlays` after proving `panel` matches `session`.
+  return applyOverlaysImpl(panel, session, overlays, invariant, validate, checkRequired)
 
 proc apply*[T](
     panel: CompiledPanel,
@@ -1129,7 +1226,7 @@ proc apply*[T](
     validate = true,
     checkRequired = true,
 ): Result[void, string] =
-  apply(
+  return apply(
     panel,
     session,
     [overlay],
@@ -1138,69 +1235,65 @@ proc apply*[T](
     checkRequired = checkRequired,
   )
 
-proc applyScratch*[T](
-    panel: CompiledPanel,
-    session: var KnobSession[T],
-    overlays: openArray[KnobOverlay],
-    invariant: KnobInvariant[T] = nil,
-): Result[void, string] =
-  ## Internal intermediate-pass overlay application for fixpoint expanders:
-  ## defers mandatory & implies-conflict rejection until final strict convergence.
-  if not session.replay.initialized:
-    return err("uninitialized KnobSession: construct via initSession")
-  var nextApplied = session.replay.appliedOverlays
-  for ov in overlays:
-    var replacedIdx = -1
-    if ov.name.len > 0:
-      for i in 0 ..< nextApplied.len:
-        if sameRank(nextApplied[i].rank, ov.rank) and nextApplied[i].name == ov.name:
-          replacedIdx = i
-          break
-    if replacedIdx >= 0:
-      nextApplied[replacedIdx] = ov
-    else:
-      nextApplied.add(ov)
-  resolveSession(
-    panel,
-    session,
-    nextApplied,
-    invariant = invariant,
-    validate = false,
-    checkRequired = false,
-    strictConstraints = false,
-  )
-
-proc retractManyScratch*[T](
+proc retractManyImpl[T](
     panel: CompiledPanel,
     session: var KnobSession[T],
     targets: openArray[(KnobRank, string)],
-    invariant: KnobInvariant[T] = nil,
+    invariant: KnobInvariant[T],
+    validate: bool,
+    checkRequired: bool,
 ): Result[void, string] =
-  ## Internal scratch batch retract for fixpoint expanders before re-expansion.
-  if not session.replay.initialized:
+  if not session.initialized:
     return err("uninitialized KnobSession: construct via initSession")
+  if panel != session.panel:
+    return err("panel mismatch: session was initialized with a different panel")
   for (rank, name) in targets:
     if name.len == 0:
       return err("cannot retract an unnamed overlay")
     if not hasRank(panel.precedence, rank):
-      return err("overlay rank '" & string(rank) & "' is not declared in panel precedence")
-  var filtered = newSeqOfCap[KnobOverlay](session.replay.appliedOverlays.len)
-  for ov in session.replay.appliedOverlays:
+      return
+        err("overlay rank '" & string(rank) & "' is not declared in panel precedence")
+  var filtered = newSeqOfCap[KnobOverlay](session.core.appliedOverlays.len)
+  for ov in session.core.appliedOverlays:
     var drop = false
     for (rank, name) in targets:
-      if sameRank(ov.rank, rank) and ov.name == name:
+      if ov.rank == rank and ov.name == name:
         drop = true
         break
     if not drop:
       filtered.add(ov)
-  resolveSession(
-    panel,
+  return session.resolveFn(
+    panel, session.core, filtered, invariant, validate, checkRequired, false
+  )
+
+proc retractMany*[T](
+    session: var KnobSession[T],
+    targets: openArray[(KnobRank, string)],
+    invariant: KnobInvariant[T] = nil,
+    validate = true,
+    checkRequired = true,
+): Result[void, string] =
+  ## Transactionally removes multiple named `(rank, name)` overlays in one pass.
+  if not session.initialized:
+    return err("uninitialized KnobSession: construct via initSession")
+  return
+    retractManyImpl(session.panel, session, targets, invariant, validate, checkRequired)
+
+proc retract*[T](
+    session: var KnobSession[T],
+    rank: KnobRank,
+    name: string,
+    invariant: KnobInvariant[T] = nil,
+    validate = true,
+    checkRequired = true,
+): Result[void, string] =
+  ## Transactionally removes a named overlay `(rank, name)` and replays `session`.
+  return retractMany(
     session,
-    filtered,
+    [(rank, name)],
     invariant = invariant,
-    validate = false,
-    checkRequired = false,
-    strictConstraints = false,
+    validate = validate,
+    checkRequired = checkRequired,
   )
 
 proc retractMany*[T](
@@ -1211,31 +1304,8 @@ proc retractMany*[T](
     validate = true,
     checkRequired = true,
 ): Result[void, string] =
-  ## Transactionally removes multiple named `(rank, name)` overlays in one pass.
-  if not session.replay.initialized:
-    return err("uninitialized KnobSession: construct via initSession")
-  for (rank, name) in targets:
-    if name.len == 0:
-      return err("cannot retract an unnamed overlay")
-    if not hasRank(panel.precedence, rank):
-      return err("overlay rank '" & string(rank) & "' is not declared in panel precedence")
-  var filtered = newSeqOfCap[KnobOverlay](session.replay.appliedOverlays.len)
-  for ov in session.replay.appliedOverlays:
-    var drop = false
-    for (rank, name) in targets:
-      if sameRank(ov.rank, rank) and ov.name == name:
-        drop = true
-        break
-    if not drop:
-      filtered.add(ov)
-  resolveSession(
-    panel,
-    session,
-    filtered,
-    invariant = invariant,
-    validate = validate,
-    checkRequired = checkRequired,
-  )
+  ## Removes multiple named overlays after proving `panel` matches `session`.
+  return retractManyImpl(panel, session, targets, invariant, validate, checkRequired)
 
 proc retract*[T](
     panel: CompiledPanel,
@@ -1246,8 +1316,8 @@ proc retract*[T](
     validate = true,
     checkRequired = true,
 ): Result[void, string] =
-  ## Transactionally removes a named overlay `(rank, name)` and replays `session`.
-  retractMany(
+  ## Transactionally removes a named overlay after proving `panel` matches `session`.
+  return retractMany(
     panel,
     session,
     [(rank, name)],
@@ -1266,7 +1336,7 @@ proc verify*[T](
 ): Result[void, string] =
   ## Pure verifier runnable at CTFE (`static:`) or runtime for `overlays`.
   var session = ?initSession(panel, baseState, invariant = invariant, validate = false)
-  apply(
+  return apply(
     panel,
     session,
     overlays,
@@ -1283,7 +1353,7 @@ proc verify*[T](
     validate = true,
     checkRequired = true,
 ): Result[void, string] =
-  verify(
+  return verify(
     panel,
     baseState,
     [overlay],

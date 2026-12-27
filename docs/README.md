@@ -21,7 +21,7 @@
 
 **Part III. Multi-Surface Architecture & Wire Codecs** — *Projecting one panel across CLI, Env, TOML, and JSON without shadow structs.*
 
-6. [Surfaces, Defaults Sync, and Wire Overlays](06-surfaces-and-routers.md)
+6. [Surfaces, Defaults Sync, and Wire Overlays](06-surfaces-and-wire-overlays.md)
 7. [Pure Layer 1 (knobs/core), Custom Scalars, and Domain Structs](07-pure-core-and-extensions.md)
 
 **Part IV. Operations & Boundaries** — *Secret redaction, wire safety, diagnostics, and where not to use `nim-knobs`.*

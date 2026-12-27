@@ -1,3 +1,0 @@
-CLI tcp-port: 61000 [cli (--listen-port)]
-CLI relay:    false [preset (preset-expand)]
-SDK relay:    false, max-peers: 8

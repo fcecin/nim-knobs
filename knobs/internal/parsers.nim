@@ -2,7 +2,10 @@
 
 {.push raises: [].}
 
-import std/[enumutils, math, parseutils, strutils], results
+import std/[enumutils, math, parseutils, strutils]
+
+import results
+
 import ./types
 
 func parseBaseUInt64*(digits: string, radix: uint64): Result[uint64, string] =
@@ -31,11 +34,12 @@ func parseBoolValue*(s: string): Result[bool, string] =
   ## Parses true/false, yes/no, y/n, on/off, 1/0 (case-insensitive).
   case s.strip().toLowerAscii()
   of "true", "yes", "y", "on", "1":
-    ok(true)
+    return ok(true)
   of "false", "no", "n", "off", "0":
-    ok(false)
+    return ok(false)
   else:
-    err("invalid boolean value (expected true/false, yes/no, y/n, on/off, or 1/0)")
+    return
+      err("invalid boolean value (expected true/false, yes/no, y/n, on/off, or 1/0)")
 
 func parseSignedValue*[T: SomeSignedInt](s: string): Result[T, string] =
   let t = s.strip()
@@ -45,16 +49,17 @@ func parseSignedValue*[T: SomeSignedInt](s: string): Result[T, string] =
     else:
       t
   if digits.len == 0 or not digits.allCharsInSet({'0' .. '9'}):
-    return err("invalid integer value")
+    return err("invalid signed integer syntax")
   let clean = if t[0] == '+': digits else: t
   var v: BiggestInt
   try:
-    if parseBiggestInt(clean, v) != clean.len or v < BiggestInt(low(T)) or
-        v > BiggestInt(high(T)):
-      return err("invalid integer value")
-    return ok(T(v))
+    if parseBiggestInt(clean, v) != clean.len:
+      return err("invalid signed integer syntax")
   except ValueError:
-    return err("invalid integer value")
+    return err("integer out of range (" & $low(T) & ".." & $high(T) & ")")
+  if v < BiggestInt(low(T)) or v > BiggestInt(high(T)):
+    return err("integer out of range (" & $low(T) & ".." & $high(T) & ")")
+  return ok(T(v))
 
 func parseUnsignedValue*[T: SomeUnsignedInt](s: string): Result[T, string] =
   let t = s.strip()
@@ -66,18 +71,20 @@ func parseUnsignedValue*[T: SomeUnsignedInt](s: string): Result[T, string] =
     else:
       t
   if digits.len == 0 or not digits.allCharsInSet({'0' .. '9'}):
-    return err("invalid unsigned integer value")
+    return err("invalid unsigned integer syntax")
   let v = parseBaseUInt64(digits, 10'u64).valueOr:
-    return err("invalid unsigned integer value")
+    return err("unsigned integer out of range (max " & $high(T) & ")")
   if v > uint64(high(T)):
-    return err("integer exceeds max value of " & $high(T))
+    return err("unsigned integer exceeds max value of " & $high(T))
   return ok(T(v))
 
 func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
   ## Strictly parses a finite decimal float with exponent-overflow and cast-UB guards.
   let t = s.strip()
-  if t.len == 0 or '_' in t:
-    return err("invalid float value")
+  if t.len == 0:
+    return err("empty float value")
+  if '_' in t:
+    return err("underscores are not allowed in float values")
   let lowT = t.toLowerAscii()
   if "nan" in lowT or "inf" in lowT:
     return err("non-finite float values are not supported")
@@ -104,7 +111,11 @@ func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
       if not sawSig:
         if ch != '0':
           sawSig = true
-          firstSigOffset = if sawDot: -(fracLeadingZeros + 1'i64) else: 0'i64
+          firstSigOffset =
+            if sawDot:
+              -(fracLeadingZeros + 1'i64)
+            else:
+              0'i64
           sigDigits.add(ch)
         elif sawDot:
           fracLeadingZeros.inc()
@@ -123,7 +134,7 @@ func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
       break
 
   if not hasMantissaDigit:
-    return err("invalid float value")
+    return err("float value missing mantissa digits")
 
   var rawExp = 0'i64
   var expNeg = false
@@ -139,15 +150,24 @@ func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
         rawExp = rawExp * 10'i64 + d
       idx.inc()
     if idx == expStart:
-      return err("invalid float value")
+      return err("float value missing exponent digits")
 
   if idx != t.len:
-    return err("invalid float value")
+    return err("unexpected characters in float value")
 
   if not sawSig:
-    return ok(if isNeg: T(-0.0) else: T(0.0))
+    return ok(
+      if isNeg:
+        T(-0.0)
+      else:
+        T(0.0)
+    )
 
-  let signedExp = if expNeg: -rawExp else: rawExp
+  let signedExp =
+    if expNeg:
+      -rawExp
+    else:
+      rawExp
   let effExp = signedExp + firstSigOffset
 
   when T is float32:
@@ -160,7 +180,12 @@ func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
   if effExp > MaxFinExp:
     return err("float value out of finite range")
   if effExp < MinSubExp:
-    return ok(if isNeg: T(-0.0) else: T(0.0))
+    return ok(
+      if isNeg:
+        T(-0.0)
+      else:
+        T(0.0)
+    )
 
   var keptLen = sigDigits.len
   if not hasTruncatedNonZero:
@@ -184,15 +209,14 @@ func parseFloatValue*[T: SomeFloat](s: string): Result[T, string] =
   var v: BiggestFloat
   try:
     if parseBiggestFloat(parseStr, v) != parseStr.len:
-      return err("invalid float value")
+      return err("failed to parse normalized float value")
   except ValueError:
-    return err("invalid float value")
+    return err("float value out of parseable range")
 
   if classify(v) in {fcNan, fcInf, fcNegInf}:
     return err("float value out of finite range")
   when T is float32:
     # Exact IEEE-754 binary32 overflow threshold: (2 - 2^-24) * 2^127.
-    # Accepts shortest decimal `$high(float32)` ("3.4028235e+38") while avoiding UB casts.
     const Float32OverflowLimit = 3.4028235677973366e+38
     if v <= -Float32OverflowLimit or v >= Float32OverflowLimit:
       return err("float value out of finite range")
@@ -218,46 +242,42 @@ func parseEnumIgnoreCase*[E: enum](s: string): Result[E, string] =
 
 func expectStringScalar*(s: KnobScalar): Result[string, string] =
   if s.kind in {KnobScalarKind.ksRaw, KnobScalarKind.ksString}:
-    ok(s.raw)
-  else:
-    err("expected string")
+    return ok(s.raw)
+  return err("expected string")
 
-func parseKnobScalar*(T: type string, s: KnobScalar): Result[string, string] =
-  expectStringScalar(s)
+func parseKnobScalar*(_: typedesc[string], s: KnobScalar): Result[string, string] =
+  return expectStringScalar(s)
 
-func parseKnobScalar*(T: type bool, s: KnobScalar): Result[bool, string] =
+func parseKnobScalar*(_: typedesc[bool], s: KnobScalar): Result[bool, string] =
   case s.kind
   of KnobScalarKind.ksBool:
-    ok(s.raw == "true")
+    return ok(s.raw == "true")
   of KnobScalarKind.ksRaw:
-    parseBoolValue(s.raw)
+    return parseBoolValue(s.raw)
   else:
-    err("expected boolean")
+    return err("expected boolean")
 
 func parseKnobScalar*[T: SomeSignedInt](
     _: typedesc[T], s: KnobScalar
 ): Result[T, string] =
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt}:
-    err("expected integer")
-  else:
-    parseSignedValue[T](s.raw)
+    return err("expected integer")
+  return parseSignedValue[T](s.raw)
 
 func parseKnobScalar*[T: SomeUnsignedInt](
     _: typedesc[T], s: KnobScalar
 ): Result[T, string] =
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt}:
-    err("expected non-negative integer")
-  else:
-    parseUnsignedValue[T](s.raw)
+    return err("expected non-negative integer")
+  return parseUnsignedValue[T](s.raw)
 
 func parseKnobScalar*[T: SomeFloat](_: typedesc[T], s: KnobScalar): Result[T, string] =
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt, KnobScalarKind.ksFloat}:
-    err("expected float")
-  else:
-    parseFloatValue[T](s.raw)
+    return err("expected float")
+  return parseFloatValue[T](s.raw)
 
 func parseKnobScalar*[E: enum](_: typedesc[E], s: KnobScalar): Result[E, string] =
-  parseEnumIgnoreCase[E](?expectStringScalar(s))
+  return parseEnumIgnoreCase[E](?expectStringScalar(s))
 
 proc parseKnobScalar*[T](
     _: typedesc[Secret[T]], s: KnobScalar
@@ -265,7 +285,7 @@ proc parseKnobScalar*[T](
   mixin parseKnobScalar
   let inner = parseKnobScalar(T, s).valueOr:
     return err("invalid secret value")
-  ok(initSecret(inner))
+  return ok(secret(inner))
 
 proc assignField*[T](dst: var T, key: string, val: KnobVal): Result[void, string] =
   ## Strictly parses and assigns a scalar, `Secret[U]`, `Opt[U]`, or `seq[U]` field.
@@ -279,26 +299,38 @@ proc assignField*[T](dst: var T, key: string, val: KnobVal): Result[void, string
     let r = assignField(inner, key, val)
     if r.isErr():
       return fail("invalid secret value")
-    dst = initSecret(inner)
+    dst = secret(inner)
+  elif T is Opt:
+    type Inner = typeof(dst.get())
+    var inner: Inner
+    ?assignField(inner, key, val)
+    dst = Opt.some(inner)
   elif T is seq:
     type Elem = typeof(dst[0])
     if not val.isSeq:
-      return fail("expected array")
+      when isSecretKnobType[Elem]():
+        return fail("invalid secret value")
+      else:
+        return fail("expected array")
     var parsed = newSeqOfCap[Elem](val.items.len)
     for item in val.items:
       let elem = parseKnobScalar(Elem, item).valueOr:
-        return fail(error)
+        when isSecretKnobType[Elem]():
+          return fail("invalid secret value")
+        else:
+          return fail(error)
       parsed.add(elem)
     dst = parsed
   else:
-    if val.isSeq or val.items.len != 1:
-      return fail("expected scalar value")
-    when T is Opt:
-      type Inner = typeof(dst.get())
-      let parsed = parseKnobScalar(Inner, val.items[0]).valueOr:
-        return fail(error)
-      dst = Opt.some(parsed)
+    when isSecretKnobType[T]():
+      if val.isSeq or val.items.len != 1:
+        return fail("invalid secret value")
+      let parsed = parseKnobScalar(T, val.items[0]).valueOr:
+        return fail("invalid secret value")
+      dst = parsed
     else:
+      if val.isSeq or val.items.len != 1:
+        return fail("expected scalar value")
       let parsed = parseKnobScalar(T, val.items[0]).valueOr:
         return fail(error)
       dst = parsed

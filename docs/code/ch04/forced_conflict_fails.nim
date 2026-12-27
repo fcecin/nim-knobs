@@ -2,7 +2,7 @@
 import knobs
 
 knobs StorageConf:
-  auditLog  bool,   "Write audit records.", default = true
+  auditDir  string, "Audit log directory."
   ephemeral bool,   "Disable disk writes.", default = true
   diskMode  bool,   "Enable disk storage."
 
@@ -10,9 +10,10 @@ panel StoragePanel(s: StorageConf):
   precedence json > default
 
   laws:
-    auditLog ==> diskMode
+    auditDir --> diskMode
     ephemeral >< diskMode: "ephemeral cannot combine with disk-mode"
 
-  surface Embedded:
-    speaks json
-    admits auditLog, diskMode
+surface Embedded(StoragePanel):
+  speaks json
+  admits auditDir, diskMode
+  requires auditDir: "audit-dir is required"

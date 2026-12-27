@@ -8,6 +8,9 @@ type
 func `$`(p: Percent): string =
   $int(p) & "%"
 
+func toKnobScalar*(p: Percent): KnobScalar =
+  knobStr($p)
+
 func parseKnobScalar*(T: type Percent, s: KnobScalar): Result[Percent, string] =
   let raw = (?expectStringScalar(s)).strip()
   let trimmed = if raw.endsWith("%"): raw[0 .. ^2] else: raw
@@ -39,16 +42,12 @@ const CorePanel = compilePanel(
 var session = initSession(CorePanel, CoreState()).valueOr:
   quit(error)
 
-let ov = KnobOverlay(
-  rank: CorePanel.rank("policy"),
-  name: "canary",
-  entries: @[
-    knobEntry("sample-rate", "75%"),
-    knobEntry("metrics", true),
-    knobEntry("metrics-port", 9200),
-  ],
-)
-doAssert CorePanel.apply(session, ov).isOk()
+var b = initOverlayBuilder(CoreState, CorePanel, "policy", name = "canary")
+b.emit("sample-rate", Percent(75))
+b.emit("metrics", true)
+b.emit("metrics-port", 9200)
+
+doAssert CorePanel.apply(session, b.finish()).isOk()
 echo "sample-rate:  ", session.state.app.sampleRate
 echo "metrics on:   ", session.state.app.metrics.isSome()
 echo "metrics port: ", session.state.app.metrics.get().port

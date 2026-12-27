@@ -8,13 +8,14 @@ import std/[monotimes, os, osproc, strutils, times]
 when defined(windows):
   import std/streams
   proc cPeekNamedPipe(
-      hNamedPipe: FileHandle,
-      lpBuffer: pointer,
-      nBufferSize: uint32,
-      lpBytesRead: ptr uint32,
-      lpTotalBytesAvail: ptr uint32,
-      lpBytesLeftThisMessage: ptr uint32,
+    hNamedPipe: FileHandle,
+    lpBuffer: pointer,
+    nBufferSize: uint32,
+    lpBytesRead: ptr uint32,
+    lpTotalBytesAvail: ptr uint32,
+    lpBytesLeftThisMessage: ptr uint32,
   ): int32 {.importc: "PeekNamedPipe", stdcall, dynlib: "kernel32".}
+
 else:
   import std/posix
 
@@ -57,8 +58,8 @@ proc drainAvailable(ap: var ActiveProc, maxBytes = MaxDrainPerPoll) =
       return
     var avail: uint32
     var chunk: array[4096, char]
-    while drained < maxBytes and
-        cPeekNamedPipe(h, nil, 0'u32, nil, addr avail, nil) != 0 and avail > 0'u32:
+    while drained < maxBytes and cPeekNamedPipe(h, nil, 0'u32, nil, addr avail, nil) != 0 and
+        avail > 0'u32:
       let want = min(chunk.len, min(int(avail), maxBytes - drained))
       let n = p.outputStream.readData(addr chunk[0], want)
       if n <= 0:
@@ -82,30 +83,18 @@ proc drainAvailable(ap: var ActiveProc, maxBytes = MaxDrainPerPoll) =
         break
 
 proc drainRemaining(ap: var ActiveProc) =
-  drainAvailable(ap)
-  when defined(windows):
-    if not ap.process.outputStream.isNil:
-      var chunk: array[4096, char]
-      while true:
-        let n = ap.process.outputStream.readData(addr chunk[0], chunk.len)
-        if n <= 0:
-          break
-        ap.appendChunk(chunk, n)
-  else:
-    let fd = cint(ap.process.outputHandle)
-    if fd >= 0:
-      let flags = fcntl(fd, F_GETFL, 0)
-      if flags >= 0:
-        discard fcntl(fd, F_SETFL, flags and (not O_NONBLOCK))
-      var chunk: array[4096, char]
-      while true:
-        let n = posix.read(fd, addr chunk[0], chunk.len)
-        if n > 0:
-          ap.appendChunk(chunk, n)
-        elif n < 0 and errno == EINTR:
-          continue
-        else:
-          break
+  ## Bounded drain after child exit so inherited grandchild pipes cannot hang.
+  for _ in 0 ..< 40:
+    let prevLen = ap.buf.len
+    drainAvailable(ap, MaxOutputBytes)
+    if ap.buf.len >= MaxOutputBytes:
+      break
+    if ap.buf.len == prevLen:
+      sleep(5)
+      let afterSleep = ap.buf.len
+      drainAvailable(ap, MaxOutputBytes)
+      if ap.buf.len == afterSleep:
+        break
 
 proc runProcessesParallel*(
     specs: openArray[ProcSpec], maxWorkers: int
@@ -127,8 +116,10 @@ proc runProcessesParallel*(
         inc nextIdx
         let hasSep = DirSep in spec.exe or AltSep in spec.exe
         let missingExe =
-          if hasSep: not fileExists(spec.exe)
-          else: findExe(spec.exe).len == 0
+          if hasSep:
+            not fileExists(spec.exe)
+          else:
+            findExe(spec.exe).len == 0
         if missingExe:
           result[idx] = ProcResult(
             exitCode: 127,
@@ -137,9 +128,7 @@ proc runProcessesParallel*(
           )
           continue
         let p = startProcess(
-          spec.exe,
-          args = spec.args,
-          options = {poUsePath, poStdErrToStdOut},
+          spec.exe, args = spec.args, options = {poUsePath, poStdErrToStdOut}
         )
         when not defined(windows):
           let fd = cint(p.outputHandle)
@@ -184,11 +173,8 @@ proc runProcessesParallel*(
           active.delete(i)
           let output = ap.buf.replace("\r\n", "\n")
           ap.process.close()
-          result[ap.idx] = ProcResult(
-            exitCode: exitCode,
-            output: output,
-            timedOut: timedOut,
-          )
+          result[ap.idx] =
+            ProcResult(exitCode: exitCode, output: output, timedOut: timedOut)
           progressed = true
         else:
           inc i

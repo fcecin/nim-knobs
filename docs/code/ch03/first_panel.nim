@@ -1,5 +1,5 @@
 # ch03/first_panel.nim
-import knobs
+import knobs/core
 
 knobs PolicyConf:
   minWorkers  int,         "Minimum worker threads.", default = 2
@@ -31,7 +31,7 @@ let tenantOv = KnobOverlay(
   rank: OrgPanel.rank("tenant"),
   name: "team-alpha",
   entries: @[
-    knobEntry("min-workers", 2, overrideMsg = "raised by orgPolicy"),
+    knobEntry("min-workers", 2),
     knobEntry("audit-secret", "sk_live_secret"),
   ],
 )

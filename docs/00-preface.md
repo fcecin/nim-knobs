@@ -8,10 +8,10 @@ Parsing is the easy part. Production configuration breaks one layer higher, wher
 2. **Invisible precedence bugs.** A low-priority preset overwrites an explicit `--max-peers=0` because `0` looks identical to "unset," or a certificate path sits inert behind `tls = false` without warning.
 3. **Unchecked cross-field laws.** Mutual exclusions (`ephemeral` vs `data-dir`), conditional dependencies (`tls-cert` requires `tls-key`), and range invariants (`min-workers <= max-workers`) rot in procedural `if` branches that only run when a user hits that exact combination.
 
-`nim-knobs` addresses those three problems in two core layers (plus optional Layer 3 helpers in `knobs/expand` and `knobs/facade` for derived overlays and checked facades):
+`nim-knobs` addresses those three problems in two layers:
 
-- **Layer 1 (`import knobs/core`):** A pure hierarchical authority, law, and constraint resolver (`KnobSession[T]`) plus a compile-time graph prover (`compilePanel`). It imports zero `std/os`, zero `std/net`, zero wire codecs, and zero surface types.
-- **Layer 2 (`import knobs`):** Declarative `knobs` and `panel` macros, plus thin wire adapters (`surface`, `loadToml`, `parseToml`) that project CLI flags, OS environment variables, flat TOML 1.0, and flat streaming JSON into named `KnobOverlay`s fed into the same Layer 1 resolver.
+- **Layer 1 (`import knobs/core`):** A pure hierarchical authority, law, and constraint resolver (`KnobSession[T]`), compile-time graph prover (`compilePanel`), CTFE-checked `OverlayBuilder` (`emit`), and the `knobs` and `panel` DSL macros. It imports zero `std/os`, zero `std/net`, zero wire codecs, and zero surface types.
+- **Layer 2 (`import knobs`):** The top-level `surface Name(PanelOrKnobs):` macro plus flat TOML/JSON helpers (`loadToml`, `parseToml`, `toToml`, `toJson`) that project CLI flags, OS environment variables, flat TOML 1.0, and flat streaming JSON into named `KnobOverlay`s fed into the same Layer 1 resolver.
 
 ## How to read this book
 

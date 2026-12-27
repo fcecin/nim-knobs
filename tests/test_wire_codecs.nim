@@ -3,9 +3,9 @@ import knobs, knobs/scalars
 import knobs/internal/[parsers, types, wire_cli, wire_json, wire_toml]
 
 knobs CodecConf:
-  prog "codec"
   configFile string, "TOML file."
   port uint16, "Port.", abbr = "p", default = 8000'u16
+  altPort uint16, "Alternate port with uppercase abbr.", abbr = "P", default = 8001'u16
   bigNum uint64, "Large 64-bit integer.", alias = "bigNum"
   signedVal int, "Signed value.", default = 0
   ratio float64, "Sampling ratio.", default = 0.5
@@ -17,14 +17,21 @@ knobs CodecConf:
   nodekey Secret[string],
     "Secret key.", abbr = "k", alias = "apiToken", default = secret("dev-secret")
 
+surface CodecCli(CodecConf):
+  prog "codec"
+  speaks cli
+
 knobs MultiEnvConf:
-  prog "multienv"
-  env "DEMO", "DEMO_NODE", "DEMO_OLD"
   port uint16, "Port.", default = 8000'u16
   nodePort uint16, "Node port.", default = 9000'u16
   host string, "Host.", default = "127.0.0.1"
 
+surface MultiEnvCli(MultiEnvConf):
+  prog "multienv"
+  speaks cli, env("DEMO", "DEMO_NODE", "DEMO_OLD")
+
 knobs TomlCheckedConf:
+  configFile string, "Regular string field named config-file."
   lo int, "Low.", default = 1
   hi int, "High.", default = 10
   reqPort uint16, "Required port.", alias = "reqPort", required
@@ -35,17 +42,19 @@ knobs TomlCheckedConf:
 
 panel ReqScalarPanel(tc: TomlCheckedConf):
   precedence cli > json > orgPolicy > default
-  surface ReqScalarCli:
-    speaks cli
-    admits TomlCheckedConf
-  surface ReqScalarJson:
-    speaks json
-    admits TomlCheckedConf
-    requires reqPort:
-      "req-port is mandatory"
 
-suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, Secret[T])":
-  test "flat JSON preserves uint64 >= 2^63, parses floats, and rejects malformed JSON":
+surface ReqScalarCli(ReqScalarPanel):
+  speaks cli
+  admits TomlCheckedConf
+
+surface ReqScalarJson(ReqScalarPanel):
+  speaks json
+  admits TomlCheckedConf
+  requires reqPort:
+    "req-port is mandatory"
+
+suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, Secret[T], toJson/toToml)":
+  test "flat JSON preserves uint64 >= 2^63, rejects duplicates/nested objects/bad caps, and parses floats":
     var pairs: seq[string]
     for idx in 0 ..< 40:
       pairs.add("\"k" & $idx & "\": \"val_" & $idx & "\"")
@@ -54,9 +63,12 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
     pairs.add("\"nums\": [1, 18446744073709551615]")
     pairs.add("\"nothing\": null")
     pairs.add("\"nested\": {\"a\": [1, 2]}")
-    let entries = parseJsonFlatObject("{" & pairs.join(", ") & "}").get()
+    let entries = parseJsonFlatObject("{" & pairs.join(", ") & "}").valueOr:
+      raiseAssert error
+    require entries.len == 45
+    require entries[0].val.items.len == 1 and entries[39].val.items.len == 1 and
+      entries[40].val.items.len == 1
     check:
-      entries.len == 45
       entries[0].key == "k0"
       entries[0].val.items[0].raw == "val_0"
       entries[39].key == "k39"
@@ -66,28 +78,30 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       entries[43].kind == FlatJsonKind.fjkNull
       entries[44].kind == FlatJsonKind.fjkObject
 
-    let floatEntries =
-      parseJsonFlatObject("""{"ratio": 1.5, "weights": [0.25, 2.5]}""").get()
-    let badArrEntries = parseJsonFlatObject("""{"b": [null], "c": [[1]]}""").get()
-    let objArrEntries = parseJsonFlatObject("""{"items": [{"k": 1}, {"k": 2}]}""").get()
+    let floatEntries = parseJsonFlatObject("""{"ratio": 1.5, "weights": [0.25, 2.5]}""").valueOr:
+      raiseAssert error
+    let badArrEntries = parseJsonFlatObject(
+      """{"b": [null], "c": [[1]], "d": [{"k": 1}]}"""
+    ).valueOr:
+      raiseAssert error
+    require floatEntries.len == 2 and floatEntries[0].val.items.len == 1 and
+      floatEntries[1].val.items.len == 2
+    require badArrEntries.len == 3
     check:
-      floatEntries.len == 2
       floatEntries[0].kind == FlatJsonKind.fjkValue
       floatEntries[0].val.items[0].kind == KnobScalarKind.ksFloat
       floatEntries[0].val.items[0].raw == "1.5"
       floatEntries[1].kind == FlatJsonKind.fjkValue
       floatEntries[1].val.items[1].kind == KnobScalarKind.ksFloat
-      badArrEntries.len == 2
       badArrEntries[0].kind == FlatJsonKind.fjkBadArray
       badArrEntries[1].kind == FlatJsonKind.fjkBadArray
-      objArrEntries.len == 1
-      objArrEntries[0].kind == FlatJsonKind.fjkValue
-      objArrEntries[0].val.isSeq
-      objArrEntries[0].val.items.len == 2
-      objArrEntries[0].val.items[0].kind == KnobScalarKind.ksJsonObject
-      objArrEntries[0].val.items[0].raw == """{"k": 1}"""
-      objArrEntries[0].val.items[1].raw == """{"k": 2}"""
-      entries[44].val.items[0].kind == KnobScalarKind.ksJsonObject
+      badArrEntries[2].kind == FlatJsonKind.fjkBadArray
+
+    # Strict RFC 8259 rejects duplicate keys and enforces nested item bounds.
+    check:
+      parseJsonFlatObject("""{"x": 1, "x": 2}""").isErr()
+      parseJsonFlatObject("""{"nested": {"a": 1, "a": 2}}""").isErr()
+      parseJsonFlatObject("""{"nested": [1, 2, 3, 4]}""", maxTotalItems = 3).isErr()
       parseJsonScalarArray("""[{"k": 1}]""").isErr()
       parseJsonFlatObject("""{"c": [{"k": 1,}]}""").isErr()
       parseJsonFlatObject("{\"x\": \"\xFF\xFE\"}").isErr()
@@ -98,8 +112,8 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       parseJsonFlatObject("""{"x": 1} trailing""").isErr()
 
     check:
-      parseKnobScalar(float64, knobFloat("1.5")).get() == 1.5
-      parseKnobScalar(float64, knobInt("2")).get() == 2.0
+      parseKnobScalar(float64, knobFloat("1.5")).valueOr(0.0) == 1.5
+      parseKnobScalar(float64, knobInt("2")).valueOr(0.0) == 2.0
       parseKnobScalar(float64, knobRaw(".")).isErr()
       parseKnobScalar(float64, knobRaw("-.")).isErr()
       parseKnobScalar(float64, knobRaw("nan")).isErr()
@@ -107,8 +121,11 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       parseKnobScalar(int, knobFloat("1.5")).isErr()
       parseKnobScalar(string, knobFloat("1.5")).isErr()
       parseKnobScalar(bool, knobFloat("1.0")).isErr()
+      # Distinct error messages for range overflow vs syntax error.
+      "out of range" in parseSignedValue[int8]("999").errorOr("")
+      "invalid signed integer" in parseSignedValue[int8]("abc").errorOr("")
 
-  test "pure-Nim flat TOML supports flat 1.0 subset, rejects non-flat/inf/nan/dates":
+  test "pure-Nim flat TOML supports flat 1.0 subset, rejects non-flat/inf/nan/dates/oversized":
     const Q3 = "\"\"\""
     let doc =
       "# Comment line\n" & "port = 0x1F40 # inline comment\n" &
@@ -117,11 +134,14 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       "flag-b = false\n" & "items = [\n" & "  \"hello\\nworld\",\n" &
       "  'literal\\path',\n" & "  '''multiline\nliteral''',\n" & "  " & Q3 &
       "escaped \\u0041" & Q3 & ",\n" & "]\n" & "nums = [0b1010, 0o77, 0xff]\n"
-    let parsed = parseTomlFlat(doc)
-    check parsed.isOk()
-    let entries = parsed.get()
+    let entries = parseTomlFlat(doc).valueOr:
+      raiseAssert error
+    require entries.len == 9
+    require entries[0].items.len == 1 and entries[1].items.len == 1 and
+      entries[2].items.len == 1 and entries[3].items.len == 1 and
+      entries[4].items.len == 3 and entries[5].items.len == 1 and
+      entries[7].items.len == 4 and entries[8].items.len == 3
     check:
-      entries.len == 9
       entries[0].items[0].raw == "8000"
       entries[1].items[0].raw == "18446744073709551615"
       entries[2].items[0].raw == "-42"
@@ -140,6 +160,9 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       entries[8].items[0].raw == "10"
       entries[8].items[1].raw == "63"
       entries[8].items[2].raw == "255"
+
+    # Direct `parseTomlFlat` enforces `maxBytes`.
+    check parseTomlFlat("port = 1\n", maxBytes = 4).isErr()
 
     for bad in [
       "[section]\nport = 1\n",
@@ -166,14 +189,17 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
     ]:
       check parseTomlFlat(bad).isErr()
 
-    let ctxErr = parseTomlFlat("\nnodekey = sk_live_supersecret999\n").error()
-    let rawKeyErr = parseTomlFlat("sk_live_rawsecretfile\n").error()
+    let ctxRes = parseTomlFlat("\nnodekey = sk_live_supersecret999\n")
+    let rawKeyRes = parseTomlFlat("sk_live_rawsecretfile\n")
     check:
-      "line 2" in ctxErr
-      "sk_live_supersecret999" notin ctxErr
-      "sk_live_rawsecretfile" notin rawKeyErr
+      ctxRes.isErr()
+      rawKeyRes.isErr()
+      "line 2" in ctxRes.errorOr("")
+      "sk_live_supersecret999" notin ctxRes.errorOr("")
+      "sk_live_rawsecretfile" notin rawKeyRes.errorOr("")
 
-    let defToml = getTempDir() / "knobs_default_cfg.toml"
+    let pid = $getCurrentProcessId()
+    let defToml = getTempDir() / ("knobs_default_cfg_" & pid & ".toml")
     writeFile(defToml, "port = 7777\n")
     defer:
       removeFile(defToml)
@@ -182,55 +208,86 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       if defMetas[i].name == "config-file":
         defMetas[i].defaultValue = defToml
     let fromDefaultToml = parseCliWireOverlays(
-        defMetas,
-        "codec",
-        "",
-        @[],
-        args = @[],
-        readEnv = false,
-        supportToml = true,
-        precedence = @[krCli, krToml],
-      )
-      .get()
+      defMetas,
+      "codec",
+      "",
+      @[],
+      args = @[],
+      readEnv = false,
+      supportToml = true,
+      precedence = @[krCli, krToml],
+    ).valueOr:
+      raiseAssert error
+    require fromDefaultToml.overlays.len == 1
+    require fromDefaultToml.overlays[0].entries.len == 1 and
+      fromDefaultToml.overlays[0].entries[0].val.items.len == 1
     check:
-      fromDefaultToml.overlays.len == 1
       fromDefaultToml.overlays[0].rank == krToml
       fromDefaultToml.overlays[0].name == "toml"
       fromDefaultToml.overlays[0].entries[0].val.items[0].raw == "7777"
 
-    let tmpFile = getTempDir() / "knobs_test_toml.toml"
+    let tmpFile = getTempDir() / ("knobs_test_toml_" & pid & ".toml")
     writeFile(tmpFile, "port = 9100\nbigNum = 18446744073709551615\nratio = 0.75\n")
     defer:
       removeFile(tmpFile)
     let sets = buildFlagSets(schemaMetas(CodecConf()))
     let loaded = readTomlFileValues(
-      tmpFile, sets.knownFlags, sets.repeatableFlags, sets.aliasToFlag
+      tmpFile,
+      sets.knownFlags,
+      sets.repeatableFlags,
+      sets.aliasToFlag,
+      tomlFlag = "config-file",
+    ).valueOr:
+      raiseAssert error
+    require loaded.hasKey("port") and loaded.hasKey("big-num") and loaded.hasKey(
+      "ratio"
     )
+    require loaded["port"].val.items.len == 1 and loaded["big-num"].val.items.len == 1 and
+      loaded["ratio"].val.items.len == 1
     check:
-      loaded.isOk()
-      loaded.get()["port"].val.items[0].raw == "9100"
-      loaded.get()["big-num"].val.items[0].raw == "18446744073709551615"
-      loaded.get()["ratio"].val.items[0].raw == "0.75"
+      loaded["port"].val.items[0].raw == "9100"
+      loaded["big-num"].val.items[0].raw == "18446744073709551615"
+      loaded["ratio"].val.items[0].raw == "0.75"
 
     writeFile(tmpFile, "port = 1\nport = 2\n")
     check readTomlFileValues(
       tmpFile, sets.knownFlags, sets.repeatableFlags, sets.aliasToFlag
-    ).isErr()
+    )
+      .isErr()
     writeFile(tmpFile, "config-file = \"other.toml\"\n")
     check readTomlFileValues(
-      tmpFile, sets.knownFlags, sets.repeatableFlags, sets.aliasToFlag
-    ).isErr()
+      tmpFile,
+      sets.knownFlags,
+      sets.repeatableFlags,
+      sets.aliasToFlag,
+      tomlFlag = "config-file",
+    )
+      .isErr()
     writeFile(tmpFile, "port = \"other.toml\"\n")
     let customTomlGuard = readTomlFileValues(
-      tmpFile, sets.knownFlags, sets.repeatableFlags, sets.aliasToFlag, tomlFlag = "port"
+      tmpFile,
+      sets.knownFlags,
+      sets.repeatableFlags,
+      sets.aliasToFlag,
+      tomlFlag = "port",
     )
-    check customTomlGuard.isErr() and "port cannot be set" in customTomlGuard.error()
+    check:
+      customTomlGuard.isErr()
+      "port cannot be set" in customTomlGuard.errorOr("")
     writeFile(tmpFile, "port = [1, 2]\n")
     check readTomlFileValues(
       tmpFile, sets.knownFlags, sets.repeatableFlags, sets.aliasToFlag
-    ).isErr()
+    )
+      .isErr()
 
-    # Generated `T.loadToml(path)` and panel surfaces enforce `required` on scalar types too!
+    # Standalone `parseToml`/`loadToml` leaves `tomlFlag` empty so `config-file` parses.
+    let plainCfgField = TomlCheckedConf.parseToml(
+      "config-file = \"ordinary.txt\"\nlo = 2\nhi = 8\nreq-port = 8080\ntok = \"ok\"\n"
+    ).valueOr:
+      raiseAssert error
+    check plainCfgField.configFile == "ordinary.txt"
+
+    # `T.loadToml(path)` and panel surfaces enforce `required` on scalar types too!
     writeFile(tmpFile, "lo = 2\nhi = 8\ntok = \"ok\"\n")
     check TomlCheckedConf.loadToml(tmpFile).isErr()
     writeFile(tmpFile, "lo = 2\nhi = 8\nreq-port = 8080\n")
@@ -242,14 +299,20 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
     )
     check TomlCheckedConf.loadToml(tmpFile).isErr()
     writeFile(tmpFile, "lo = 2\nhi = 8\nreq-port = 8080\ntok = \"ok\"\n")
-    let tomlOk = TomlCheckedConf.loadToml(tmpFile)
-    check tomlOk.isOk() and tomlOk.get().tok == "ok" and tomlOk.get().reqPort == 8080'u16
-
+    let tomlOk = TomlCheckedConf.loadToml(tmpFile).valueOr:
+      raiseAssert error
     check:
+      tomlOk.tok == "ok"
+      tomlOk.reqPort == 8080'u16
+
+    # JSON surfaces return `Result[KnobSession[T], string]` without `KnobLoad`.
+    let jsonOk = parseReqScalarJson("""{"tok": "ok", "reqPort": 8080}""").valueOr:
+      raiseAssert error
+    check:
+      jsonOk.state.tc.reqPort == 8080'u16
       loadReqScalarCli(@["--tok=ok"], readEnv = false).isErr()
       loadReqScalarCli(@["--tok=ok", "--req-port=8080"], readEnv = false).isOk()
-      parseReqScalarJson("""{"tok": "ok"}""").error() == "req-port is mandatory"
-      parseReqScalarJson("""{"tok": "ok", "reqPort": 8080}""").isOk()
+      parseReqScalarJson("""{"tok": "ok"}""").errorOr("") == "req-port is mandatory"
       verifyReqScalarPanel(
         KnobOverlay(
           rank: ReqScalarPanel.rank("orgPolicy"), entries: @[knobEntry("tok", "ok")]
@@ -264,18 +327,52 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       )
         .isOk()
 
-  test "CLI flags, --<alias>, single-dash abbr, --no-<bool>, negative ints, and Secret[T] redaction":
-    let res = CodecConf.parse(
+  test "toToml and toJson serialize flat redacted snapshots that round-trip cleanly":
+    let cfg = CodecConf(
+      port: 9090'u16,
+      altPort: 9091'u16,
+      signedVal: -7,
+      ratio: 0.75,
+      flagA: true,
+      items: @["a", "b\"c"],
+      nodekey: secret("super_secret_dump_42"),
+    )
+    let dumpedToml = toToml(cfg)
+    let dumpedJson = toJson(cfg)
+    check:
+      "super_secret_dump_42" notin dumpedToml
+      "super_secret_dump_42" notin dumpedJson
+      "nodekey = \"<redacted>\"" in dumpedToml
+      "\"nodekey\": \"<redacted>\"" in dumpedJson
+      "port = 9090" in dumpedToml
+      "\"port\": 9090" in dumpedJson
+    let rtToml = CodecConf.parseToml(dumpedToml).valueOr:
+      raiseAssert error
+    check:
+      rtToml.port == 9090'u16
+      rtToml.altPort == 9091'u16
+      rtToml.signedVal == -7
+      rtToml.ratio == 0.75
+      rtToml.flagA
+      rtToml.items == @["a", "b\"c"]
+    let rtJsonEntries = parseJsonFlatObject(dumpedJson).valueOr:
+      raiseAssert error
+    check rtJsonEntries.len > 0
+
+  test "CLI flags, case-distinct POSIX -p/-P, --<alias>, --no-<bool>, negative ints, and Secret[T] redaction":
+    let res = loadCodecCli(
       @[
-        "-p:9001", "-a", "--flag-b=false", "--signed-val", "-12", "-i=one", "-i", "two",
-        "--ratio", "-.5", "--apiToken=secret_via_alias",
+        "-p:9001", "-P", "9002", "-a", "--flag-b=false", "--signed-val", "-12",
+        "-i=one", "-i", "two", "--ratio", "-.5", "--apiToken=secret_via_alias",
       ],
       readEnv = false,
-    )
-    check res.isOk()
-    let s = res.get().session.state
+    ).valueOr:
+      raiseAssert error
+    require res.kind == KnobLoadKind.klLoaded
+    let s = res.session.state
     check:
       s.port == 9001'u16
+      s.altPort == 9002'u16
       s.flagA
       not s.flagB
       s.signedVal == -12
@@ -284,52 +381,56 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       s.nodekey.reveal() == "secret_via_alias"
 
     # Double-dash short abbr `--p` is rejected cleanly; single-dash `-p` is canonical.
-    check CodecConf.parse(@["--p=9001"], readEnv = false).isErr()
+    check loadCodecCli(@["--p=9001"], readEnv = false).isErr()
 
-    let noHint = CodecConf.parse(@["--no-flag-a"], readEnv = false).error()
+    let noHint = loadCodecCli(@["--no-flag-a"], readEnv = false).errorOr("")
     check "use --flag-a=false" in noHint
 
-    check CodecConf.parse(@["--version"], readEnv = false).isErr()
-    check "-v, --version" notin CodecConf.help()
+    check loadCodecCli(@["--version"], readEnv = false).isErr()
+    check "-v, --version" notin helpCodecCli()
 
-    let helpTxt = CodecConf.help()
+    let helpTxt = helpCodecCli()
     check:
       "dev-secret" notin helpTxt
       "[default: <redacted>]" in helpTxt
 
     # Unknown option strips `=value` / `:value` so values never echo.
-    let splitUnknown = CodecConf.parse(@["--api-tokne=SUPERSECRET"], readEnv = false)
+    let splitUnknown = loadCodecCli(@["--api-tokne=SUPERSECRET"], readEnv = false)
     check:
       splitUnknown.isErr()
-      "SUPERSECRET" notin splitUnknown.error()
-      "--api-tokne" in splitUnknown.error()
+      "SUPERSECRET" notin splitUnknown.errorOr("")
+      "--api-tokne" in splitUnknown.errorOr("")
 
     # Constant secret error replacement eliminates any substring oracle on `Secret[T]`.
     var secNum = secret(0'u16)
-    let shortErr = assignField(secNum, "secret-port", knobVal(knobRaw("e"))).error()
+    let shortErr = assignField(secNum, "secret-port", knobVal(knobRaw("e"))).errorOr("")
     let hexErr =
-      assignField(secNum, "secret-port", knobVal(knobRaw("0xDEADBEEF1234"))).error()
+      assignField(secNum, "secret-port", knobVal(knobRaw("0xDEADBEEF1234"))).errorOr("")
     check:
       "invalid secret value" in shortErr
       "invalid secret value" in hexErr
       "DEADBEEF1234" notin hexErr
 
   test "env sequences handle JSON arrays, whitespace lists, and multi-prefix precedence":
-    let wsList = parseEnvSeq("[::1]:8080 https://host:8545").get()
+    let wsList = parseEnvSeq("[::1]:8080 https://host:8545").valueOr:
+      raiseAssert error
+    require wsList.items.len == 2
     check:
       wsList.isSeq
-      wsList.items.len == 2
       wsList.items[0].raw == "[::1]:8080"
       wsList.items[1].raw == "https://host:8545"
 
-    let jsonArr = parseEnvSeq("""["[::1]", "a b", "c"]""").get()
+    let jsonArr = parseEnvSeq("""["[::1]", "a b", "c"]""").valueOr:
+      raiseAssert error
+    require jsonArr.items.len == 3
     check:
       jsonArr.isSeq
-      jsonArr.items.len == 3
       jsonArr.items[0].raw == "[::1]"
       jsonArr.items[1].raw == "a b"
 
-    let bigArr = parseEnvSeq("[18446744073709551615]").get()
+    let bigArr = parseEnvSeq("[18446744073709551615]").valueOr:
+      raiseAssert error
+    require bigArr.items.len == 1
     check bigArr.items[0].raw == "18446744073709551615"
 
     check normalizeEnvPrefix("APP_") == "APP_"
@@ -340,9 +441,11 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       delEnv("DEMO_NODE_PORT")
       delEnv("DEMO_OLD_PORT")
       delEnv("DEMO_OLD_HOST")
-    let multi = MultiEnvConf.parse(@[], readEnv = true).get().session
+    let multi = loadMultiEnvCli(@[], readEnv = true).valueOr:
+      raiseAssert error
+    require multi.kind == KnobLoadKind.klLoaded
     check:
-      multi.state.nodePort == 7001'u16
-      multi.state.port == 7002'u16
-      multi.state.host == "oldhost"
-      multi.notices.len == 0
+      multi.session.state.nodePort == 7001'u16
+      multi.session.state.port == 7002'u16
+      multi.session.state.host == "oldhost"
+      multi.session.notices.len == 0

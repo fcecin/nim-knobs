@@ -7,11 +7,10 @@
 import std/[algorithm, os, sets, strutils]
 import packages/docutils/highlite
 
-type
-  NavEntry = object
-    label: string
-    href: string ## e.g. "03-first-program.html"
-    isPart: bool
+type NavEntry = object
+  label: string
+  href: string ## e.g. "03-first-panel.html"
+  isPart: bool
 
 const BookCss = """
 :root {
@@ -205,11 +204,16 @@ func escHtml(s: string): string =
   result = newStringOfCap(s.len + 16)
   for c in s:
     case c
-    of '&': result.add("&amp;")
-    of '<': result.add("&lt;")
-    of '>': result.add("&gt;")
-    of '"': result.add("&quot;")
-    else: result.add(c)
+    of '&':
+      result.add("&amp;")
+    of '<':
+      result.add("&lt;")
+    of '>':
+      result.add("&gt;")
+    of '"':
+      result.add("&quot;")
+    else:
+      result.add(c)
 
 func slugify(text: string): string =
   var prevDash = false
@@ -296,9 +300,7 @@ proc findClosingParen(text: string, startPos: int): int =
     inc k
   -1
 
-proc renderInline(
-    text: string, mdNames: HashSet[string], docsDir: string
-): string =
+proc renderInline(text: string, mdNames: HashSet[string], docsDir: string): string =
   ## Renders inline code, images, links, bold, and italics with safe HTML escaping.
   var i = 0
   let n = text.len
@@ -326,9 +328,7 @@ proc renderInline(
         if closeParen >= 0:
           let alt = text[i + 2 ..< closeB]
           let src = text[closeB + 2 ..< closeParen].strip
-          result.add(
-            "<img src=\"" & escHtml(src) & "\" alt=\"" & escHtml(alt) & "\">"
-          )
+          result.add("<img src=\"" & escHtml(src) & "\" alt=\"" & escHtml(alt) & "\">")
           i = closeParen + 1
           continue
     # 3) Link: [label](href)
@@ -349,8 +349,8 @@ proc renderInline(
           let href = text[j + 2 ..< closeParen].strip
           let dest = rewriteHref(href, mdNames, docsDir)
           result.add(
-            "<a href=\"" & escHtml(dest) & "\">" &
-              renderInline(label, mdNames, docsDir) & "</a>"
+            "<a href=\"" & escHtml(dest) & "\">" & renderInline(label, mdNames, docsDir) &
+              "</a>"
           )
           i = closeParen + 1
           continue
@@ -364,11 +364,14 @@ proc renderInline(
         )
         i = closePos + 2
         continue
-    # 4) Italic: *...*
+    # 4) Italic: *...* (skip inline backtick code spans while searching for closing `*`)
     if text[i] == '*' and (i + 1 < n and text[i + 1] != ' '):
       var closePos = i + 1
+      var inTick = false
       while closePos < n:
-        if text[closePos] == '*' and
+        if text[closePos] == '`':
+          inTick = not inTick
+        elif not inTick and text[closePos] == '*' and
             not (closePos + 1 < n and text[closePos + 1] == '*'):
           break
         inc closePos
@@ -379,7 +382,8 @@ proc renderInline(
         i = closePos + 1
         continue
     # 5) Backslash escape (e.g. `\*`, `\|`)
-    if text[i] == '\\' and i + 1 < n and text[i + 1] in {'\\', '*', '_', '`', '[', ']', '|'}:
+    if text[i] == '\\' and i + 1 < n and
+        text[i + 1] in {'\\', '*', '_', '`', '[', ']', '|'}:
       result.add(escHtml($text[i + 1]))
       i += 2
       continue
@@ -426,7 +430,7 @@ func isOrderedItem(line: string, num: var int, rest: var string): bool =
   var i = 0
   while i < s.len and s[i] in {'0' .. '9'}:
     inc i
-  if i > 0 and i + 1 < s.len and s[i] == '.' and s[i + 1] == ' ':
+  if i in 1 .. 9 and i + 1 < s.len and s[i] == '.' and s[i + 1] == ' ':
     num = parseInt(s[0 ..< i])
     rest = s[i + 2 .. ^1]
     return true
@@ -514,8 +518,8 @@ func isBlockStart(line: string): bool =
   let s = line.strip
   if s.len == 0:
     return true
-  if s.startsWith("#") or s.startsWith(">") or
-      s.startsWith("<!--") or s == "---" or s == "***":
+  if s.startsWith("#") or s.startsWith(">") or s.startsWith("<!--") or s == "---" or
+      s == "***":
     return true
   var dummyInt: int
   var dummyStr: string
@@ -564,17 +568,25 @@ proc renderMarkdown(
       inc i
       var codeLines: seq[string]
       while i < n and
-          not (indentOf(lines[i]) <= openIndent + 3 and
-            isFenceClose(lines[i].strip, openTicks)):
+          not (
+            indentOf(lines[i]) <= openIndent + 3 and
+            isFenceClose(lines[i].strip, openTicks)
+          )
+      :
         codeLines.add(stripIndentCols(lines[i], openIndent))
         inc i
       if i < n:
         inc i
       let raw = codeLines.join("\n")
       if lang == "nim":
-        outHtml.add("<pre><code class=\"lang-nim\">" & highlightNim(raw) & "</code></pre>")
+        outHtml.add(
+          "<pre><code class=\"lang-nim\">" & highlightNim(raw) & "</code></pre>"
+        )
       elif lang.len > 0:
-        outHtml.add("<pre><code class=\"lang-" & escHtml(lang) & "\">" & escHtml(raw) & "</code></pre>")
+        outHtml.add(
+          "<pre><code class=\"lang-" & escHtml(lang) & "\">" & escHtml(raw) &
+            "</code></pre>"
+        )
       else:
         outHtml.add("<pre class=\"out\"><code>" & escHtml(raw) & "</code></pre>")
       continue
@@ -668,7 +680,9 @@ proc renderMarkdown(
           let nxtStripped = nxt.strip
           if inFence:
             subLines.add(stripIndentCols(nxt, fenceCut))
-            if indentOf(nxt) <= fenceIndent + 3 and isFenceClose(nxtStripped, fenceTicks):
+            if indentOf(nxt) <= fenceIndent + 3 and isFenceClose(
+              nxtStripped, fenceTicks
+            ):
               inFence = false
             inc i
             continue
@@ -738,7 +752,11 @@ proc parseSidebar(readmeText: string, mdNames: HashSet[string]): seq[NavEntry] =
         (s.len > 3 and s[0] in {'0' .. '9'} and ". [" in s):
       let openB = s.find('[')
       let closeB = s.find("](", openB + 1)
-      let closeP = if closeB > 0: s.find(')', closeB + 2) else: -1
+      let closeP =
+        if closeB > 0:
+          s.find(')', closeB + 2)
+        else:
+          -1
       if openB >= 0 and closeB > openB and closeP > closeB:
         let label = s[openB + 1 ..< closeB]
         let target = s[closeB + 2 ..< closeP]
@@ -851,6 +869,14 @@ const StoryCss = """
     margin-bottom: 1.25rem;
   }
 
+  h3 {
+    font-size: 1.15rem;
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 2rem 0 0.7rem;
+    color: var(--ink);
+  }
+
   p {
     margin: 0 0 1.18rem;
   }
@@ -919,17 +945,6 @@ const StoryCss = """
     font-size: 0.72rem;
   }
 
-  pre.finale {
-    border-left: 2px solid var(--accent);
-    padding: 0.85rem 1.35rem;
-    margin: 1.4rem 0;
-  }
-
-  pre.finale code {
-    font-size: 0.98rem;
-    color: var(--accent);
-  }
-
   figure.plate {
     margin: 2.3rem -2.4rem 2.5rem;
     padding: 0;
@@ -961,55 +976,6 @@ const StoryCss = """
     figcaption { padding: 0 0.4rem; }
   }
 
-  .chord-key {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.5rem 1.75rem;
-    max-width: 39rem;
-    margin: 0.9rem auto 0;
-    text-align: left;
-    font-style: normal;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    font-size: 0.74rem;
-    line-height: 1.45;
-    letter-spacing: 0.005em;
-    color: var(--muted);
-  }
-
-  @media (max-width: 640px) {
-    .chord-key { grid-template-columns: 1fr; }
-  }
-
-  .chord-key > span {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.48rem;
-  }
-
-  .chord-key > span > span {
-    display: block;
-  }
-
-  .chord-key strong {
-    color: var(--ink);
-    font-weight: 600;
-  }
-
-  .swatch {
-    display: inline-block;
-    width: 0.54rem;
-    height: 0.54rem;
-    margin-top: 0.3rem;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-
-  .coda {
-    margin-top: 2.2rem;
-    font-style: italic;
-    color: var(--muted);
-  }
-
   footer.book-nav {
     margin-top: 3.2rem;
     padding-top: 1.35rem;
@@ -1024,12 +990,101 @@ const StoryCss = """
   }
 """
 
-proc readJpegDims(path: string): tuple[w, h: int] =
-  ## Reads width/height from a JPEG file's SOF marker without external deps.
-  if not fileExists(path):
+const MaxJpegHeaderBytes = 256 * 1024
+
+proc splitRootAndSegs(absPath: string): tuple[root: string, segs: seq[string]] =
+  when defined(windows):
+    if absPath.len >= 2 and absPath[1] == ':':
+      return (absPath[0 .. 1] & '\\', absPath[2 .. ^1].split({'\\', '/'}))
+    if absPath.startsWith("\\\\"):
+      let rest = absPath[2 .. ^1].split({'\\', '/'})
+      if rest.len >= 2:
+        return ("\\\\" & rest[0] & "\\" & rest[1] & "\\", rest[2 .. ^1])
+    return ("\\", absPath.split({'\\', '/'}))
+  else:
+    return ("/", absPath.split('/'))
+
+proc normCmpPath(p: string): string =
+  when defined(windows):
+    p.toLowerAscii().replace('\\', '/')
+  else:
+    p
+
+proc isFilesystemRoot(p, root: string): bool =
+  p == root or isRootDir(p) or parentDir(p).len == 0 or parentDir(p) == p
+
+proc expandSafe(p: string): tuple[ok: bool, path: string] =
+  if not dirExists(p) and not fileExists(p):
+    return (false, "")
+  try:
+    return (true, expandFilename(p))
+  except OSError:
+    return (false, "")
+
+proc resolveRealPath(path: string): tuple[ok: bool, real: string, finalSymlink: bool] =
+  ## Resolves symlinks component by component before applying `..` steps.
+  let absPath = absolutePath(path)
+  let (root, segs) = splitRootAndSegs(absPath)
+  var cur = root
+  var symStack: seq[bool]
+  for seg in segs:
+    if seg.len == 0 or seg == ".":
+      continue
+    if seg == "..":
+      if symlinkExists(cur):
+        let exp = expandSafe(cur)
+        if not exp.ok:
+          return (false, "", false)
+        cur = exp.path
+      if symStack.len > 0:
+        discard symStack.pop()
+      if not isFilesystemRoot(cur, root):
+        let p = parentDir(cur)
+        cur = if p.len == 0: root else: p
+    else:
+      cur = cur / seg
+      var isSym = false
+      if symlinkExists(cur):
+        let exp = expandSafe(cur)
+        if not exp.ok:
+          return (false, "", false)
+        cur = exp.path
+        isSym = true
+      symStack.add(isSym)
+  (true, cur, symStack.len > 0 and symStack[^1])
+
+proc readJpegDims(docsDir, src: string): tuple[w, h: int] =
+  ## Reads width/height from a bounded regular JPEG inside `docsDir`.
+  if src.len == 0 or isAbsolute(src) or src.startsWith("http://") or
+      src.startsWith("https://"):
     return (0, 0)
-  let data = readFile(path)
-  if data.len < 4 or data[0].byte != 0xFF or data[1].byte != 0xD8:
+  let docsRes = resolveRealPath(docsDir)
+  let imgRes = resolveRealPath(docsDir / src)
+  if not docsRes.ok or not imgRes.ok or imgRes.finalSymlink:
+    return (0, 0)
+  let cmpDocs =
+    normCmpPath(docsRes.real).strip(leading = false, trailing = true, chars = {'/'})
+  let cmpImg = normCmpPath(imgRes.real)
+  if not cmpImg.startsWith(cmpDocs & "/"):
+    return (0, 0)
+  if not fileExists(imgRes.real):
+    return (0, 0)
+  try:
+    if getFileInfo(imgRes.real, followSymlink = false).kind != pcFile:
+      return (0, 0)
+  except OSError:
+    return (0, 0)
+  var f: File
+  if not open(f, imgRes.real, fmRead):
+    return (0, 0)
+  defer:
+    close(f)
+  var data = newString(MaxJpegHeaderBytes)
+  let nRead = readBuffer(f, addr data[0], MaxJpegHeaderBytes)
+  if nRead < 4:
+    return (0, 0)
+  data.setLen(nRead)
+  if data[0].byte != 0xFF or data[1].byte != 0xD8:
     return (0, 0)
   var pos = 2
   while pos + 4 <= data.len:
@@ -1057,49 +1112,6 @@ proc readJpegDims(path: string): tuple[w, h: int] =
       break
     pos += segLen
   (0, 0)
-
-func swatchColorHex(name: string): string =
-  case name.toLowerAscii.strip
-  of "emerald": "#169960"
-  of "cobalt": "#1d4ed8"
-  of "violet": "#7a35d8"
-  of "rose": "#e03858"
-  of "cyan": "#0da2b8"
-  of "saffron": "#ebb418"
-  else: ""
-
-proc renderStoryCaption(
-    caption: string, mdNames: HashSet[string], docsDir: string
-): string =
-  ## Renders a plate caption; turns `Color: label | ...` legends into swatch dots.
-  if " | " in caption:
-    let parts = caption.split(" | ")
-    var spans: seq[string]
-    var allSwatches = parts.len >= 2
-    for part in parts:
-      let colon = part.find(':')
-      if colon <= 0:
-        allSwatches = false
-        break
-      let hex = swatchColorHex(part[0 ..< colon])
-      if hex.len == 0:
-        allSwatches = false
-        break
-      let label = part[colon + 1 .. ^1].strip
-      let subColon = label.find(':')
-      let renderedLabel =
-        if subColon > 0:
-          "<strong>" & renderInline(label[0 ..< subColon].strip, mdNames, docsDir) &
-            "</strong>: " & renderInline(label[subColon + 1 .. ^1].strip, mdNames, docsDir)
-        else:
-          renderInline(label, mdNames, docsDir)
-      spans.add(
-        "      <span><i class=\"swatch\" style=\"background:" & hex & "\"></i><span>" &
-          renderedLabel & "</span></span>"
-      )
-    if allSwatches:
-      return "\n    <div class=\"chord-key\">\n" & spans.join("\n") & "\n    </div>\n  "
-  renderInline(caption, mdNames, docsDir)
 
 proc parseImageLine(stripped: string, alt, src: var string): bool =
   if not stripped.startsWith("!["):
@@ -1183,7 +1195,7 @@ proc renderStoryPage(
       if i < n and isSingleItalicLine(lines[i].strip):
         caption = lines[i].strip[1 .. ^2].strip
         inc i
-      let (w, h) = readJpegDims(docsDir / src)
+      let (w, h) = readJpegDims(docsDir, src)
       var attrs = "src=\"" & escHtml(src) & "\""
       if w > 0 and h > 0:
         attrs.add(" width=\"" & $w & "\" height=\"" & $h & "\"")
@@ -1193,14 +1205,13 @@ proc renderStoryPage(
       var fig = "<figure class=\"plate\">\n  <img " & attrs & ">\n"
       if caption.len > 0:
         fig.add(
-          "  <figcaption>" & renderStoryCaption(caption, mdNames, docsDir) &
-            "</figcaption>\n"
+          "  <figcaption>" & renderInline(caption, mdNames, docsDir) & "</figcaption>\n"
         )
       fig.add("</figure>")
       blocks.add((false, fig))
       inc plateCount
       continue
-    # Fenced code block (editorial print style; single-word `program` gets `.finale`).
+    # Fenced code block (editorial print style).
     var openTicks = 0
     var lang = ""
     if parseFenceOpen(stripped, openTicks, lang):
@@ -1208,22 +1219,31 @@ proc renderStoryPage(
       inc i
       var codeLines: seq[string]
       while i < n and
-          not (indentOf(lines[i]) <= openIndent + 3 and
-            isFenceClose(lines[i].strip, openTicks)):
+          not (
+            indentOf(lines[i]) <= openIndent + 3 and
+            isFenceClose(lines[i].strip, openTicks)
+          )
+      :
         codeLines.add(stripIndentCols(lines[i], openIndent))
         inc i
       if i < n:
         inc i
       let raw = codeLines.join("\n")
-      if raw == "panel":
-        blocks.add((false, "<pre class=\"finale\"><code>" & escHtml(raw) & "</code></pre>"))
-      else:
-        blocks.add((false, "<pre><code>" & escHtml(raw) & "</code></pre>"))
+      blocks.add((false, "<pre><code>" & escHtml(raw) & "</code></pre>"))
       continue
-    # Section heading (`## ...`).
+    # Section headings (`## ...`, `### ...`).
+    if stripped.startsWith("### "):
+      let headingText = stripped[4 .. ^1].strip
+      blocks.add(
+        (false, "<h3>" & renderInline(headingText, mdNames, docsDir) & "</h3>")
+      )
+      inc i
+      continue
     if stripped.startsWith("## "):
       let headingText = stripped[3 .. ^1].strip
-      blocks.add((false, "<h2>" & renderInline(headingText, mdNames, docsDir) & "</h2>"))
+      blocks.add(
+        (false, "<h2>" & renderInline(headingText, mdNames, docsDir) & "</h2>")
+      )
       inc i
       continue
     # Unordered bullet list (`- ` or `* `).
@@ -1232,13 +1252,16 @@ proc renderStoryPage(
       while i < n:
         let cur = lines[i].strip
         if cur.startsWith("- ") or cur.startsWith("* "):
-          items.add("  <li>" & renderInline(cur[2 .. ^1].strip, mdNames, docsDir) & "</li>")
+          items.add(
+            "  <li>" & renderInline(cur[2 .. ^1].strip, mdNames, docsDir) & "</li>"
+          )
           inc i
         elif cur.len == 0:
           break
         else:
           if items.len > 0:
-            items[^1] = items[^1][0 .. ^6] & " " & renderInline(cur, mdNames, docsDir) & "</li>"
+            items[^1] =
+              items[^1][0 .. ^6] & " " & renderInline(cur, mdNames, docsDir) & "</li>"
           inc i
       blocks.add((false, "<ul>\n" & items.join("\n") & "\n</ul>"))
       continue
@@ -1247,8 +1270,8 @@ proc renderStoryPage(
     while i < n:
       let cur = lines[i].strip
       if cur.len == 0 or cur == "---" or cur == "***" or cur.startsWith("#") or
-          cur.startsWith("![") or cur.startsWith("```") or
-          cur.startsWith("- ") or cur.startsWith("* "):
+          cur.startsWith("![") or cur.startsWith("```") or cur.startsWith("- ") or
+          cur.startsWith("* "):
         break
       pLines.add(cur)
       inc i
@@ -1258,23 +1281,16 @@ proc renderStoryPage(
       inc i
 
   var firstPara = -1
-  var hasFinale = false
-  var lastPara = -1
   for idx, blk in blocks:
-    if "<pre class=\"finale\">" in blk.html:
-      hasFinale = true
     if blk.isPara:
-      if firstPara < 0:
-        firstPara = idx
-      lastPara = idx
+      firstPara = idx
+      break
 
   var bodyParts: seq[string]
   for idx, blk in blocks:
     if blk.isPara:
       if idx == firstPara:
         bodyParts.add("<p class=\"lead\">" & blk.html & "</p>")
-      elif hasFinale and idx == lastPara:
-        bodyParts.add("<p class=\"coda\">" & blk.html & "</p>")
       else:
         bodyParts.add("<p>" & blk.html & "</p>")
     else:
@@ -1283,22 +1299,26 @@ proc renderStoryPage(
   var headerHtml = "<header>\n  <p class=\"kicker\">nim-knobs</p>\n"
   headerHtml.add("  <h1>" & renderInline(title, mdNames, docsDir) & "</h1>\n")
   if subtitle.len > 0:
-    headerHtml.add("  <p class=\"subtitle\">" & renderInline(subtitle, mdNames, docsDir) & "</p>\n")
+    headerHtml.add(
+      "  <p class=\"subtitle\">" & renderInline(subtitle, mdNames, docsDir) & "</p>\n"
+    )
   if byline.len > 0:
-    headerHtml.add("  <p class=\"byline\">" & renderInline(byline, mdNames, docsDir) & "</p>\n")
+    headerHtml.add(
+      "  <p class=\"byline\">" & renderInline(byline, mdNames, docsDir) & "</p>\n"
+    )
   headerHtml.add("  <hr class=\"header-rule\">\n</header>")
 
   var footerHtml = ""
   if footerLines.len > 0:
-    footerHtml = "\n\n<footer class=\"book-nav\">\n  <p>" &
+    footerHtml =
+      "\n\n<footer class=\"book-nav\">\n  <p>" &
       renderInline(footerLines.join(" "), mdNames, docsDir) & "</p>\n</footer>"
 
   "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" &
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" &
-    "<title>" & escHtml(title) & " — nim-knobs</title>\n" &
-    "<style>\n" & StoryCss & "</style>\n</head>\n<body>\n<article>\n\n" &
-    headerHtml & "\n\n" & bodyParts.join("\n\n") & footerHtml & "\n\n" &
-    "</article>\n</body>\n</html>\n"
+    "<title>" & escHtml(title) & " — nim-knobs</title>\n" & "<style>\n" & StoryCss &
+    "</style>\n</head>\n<body>\n<article>\n\n" & headerHtml & "\n\n" &
+    bodyParts.join("\n\n") & footerHtml & "\n\n" & "</article>\n</body>\n</html>\n"
 
 proc buildHtmlBook*(docsDir, outDir: string): int =
   ## Compiles every top-level `*.md` file in `docsDir` into static HTML in `outDir`.
@@ -1326,25 +1346,47 @@ proc buildHtmlBook*(docsDir, outDir: string): int =
     if not entry.isPart:
       order.add(entry)
 
-  removeDir(outDir)
-  createDir(outDir)
+  let outRes = resolveRealPath(outDir)
+  let docsRes = resolveRealPath(docsDir)
+  doAssert outDir.strip().len > 0 and outRes.ok and not outRes.finalSymlink,
+    "refusing symlink, broken, or empty HTML output directory: " & outDir
+  doAssert docsRes.ok, "invalid docs directory: " & docsDir
+  let normOut = outRes.real
+  let normDocs = docsRes.real
+  let cmpOut =
+    normCmpPath(normOut).strip(leading = false, trailing = true, chars = {'/'})
+  let cmpDocs =
+    normCmpPath(normDocs).strip(leading = false, trailing = true, chars = {'/'})
+  let isRoot =
+    isRootDir(normOut) or parentDir(normOut).len == 0 or parentDir(normOut) == normOut
+  let isSame = cmpOut == cmpDocs
+  let isDocsAncestor = cmpOut.len == 0 or cmpDocs.startsWith(cmpOut & "/")
+  let isInsideDocs = cmpOut.startsWith(cmpDocs & "/")
+  doAssert not isRoot and not isSame and not isDocsAncestor and not isInsideDocs,
+    "refusing unsafe HTML output directory: " & outDir
+  removeDir(normOut)
+  createDir(normOut)
 
-  # Copy static image assets (such as `docs/images/story/*`) into `outDir/images`
+  # Copy static image assets (such as `docs/images/story/*`) into `normOut/images`
   # so both hand-crafted pages (`story.html`) and Markdown pages resolve relative
   # `images/...` paths identically in `docs/` and `build/book-html/`.
   let imagesSrc = docsDir / "images"
   if dirExists(imagesSrc):
-    copyDir(imagesSrc, outDir / "images")
+    copyDir(imagesSrc, normOut / "images")
 
   for name in sources:
     let htmlName = name[0 ..< name.len - 3] & ".html"
     let src = readFile(docsDir / name)
     if name == "story.md":
-      writeFile(outDir / htmlName, renderStoryPage(src, mdNames, docsDir))
+      writeFile(normOut / htmlName, renderStoryPage(src, mdNames, docsDir))
       continue
 
     let (title, body) = renderMarkdown(src, mdNames, docsDir)
-    let pageTitle = if title.len > 0: title else: name[0 ..< name.len - 3]
+    let pageTitle =
+      if title.len > 0:
+        title
+      else:
+        name[0 ..< name.len - 3]
 
     var navHtml = "<nav class=\"sidebar\">\n"
     navHtml.add("<a class=\"brand\" href=\"README.html\">nim-knobs</a>\n")
@@ -1380,8 +1422,8 @@ proc buildHtmlBook*(docsDir, outDir: string): int =
       pagerHtml.add("<span></span>")
     if nextHref.len > 0:
       pagerHtml.add(
-        "<a id=\"next-link\" href=\"" & escHtml(nextHref) & "\">" &
-          escHtml(nextLabel) & " &rarr;</a>"
+        "<a id=\"next-link\" href=\"" & escHtml(nextHref) & "\">" & escHtml(nextLabel) &
+          " &rarr;</a>"
       )
     else:
       pagerHtml.add("<span></span>")
@@ -1396,13 +1438,12 @@ proc buildHtmlBook*(docsDir, outDir: string): int =
     let page =
       "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" &
       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" &
-      "<title>" & escHtml(pageTitle) & " — nim-knobs</title>\n" &
-      "<style>\n" & BookCss & "</style>\n</head>\n<body>\n" &
-      navHtml & "\n<main><article>\n" & body & "\n" & pagerHtml &
-      "\n</article></main>\n" & keyJs & "\n</body>\n</html>\n"
+      "<title>" & escHtml(pageTitle) & " — nim-knobs</title>\n" & "<style>\n" & BookCss &
+      "</style>\n</head>\n<body>\n" & navHtml & "\n<main><article>\n" & body & "\n" &
+      pagerHtml & "\n</article></main>\n" & keyJs & "\n</body>\n</html>\n"
 
-    writeFile(outDir / htmlName, page)
+    writeFile(normOut / htmlName, page)
     if name == "README.md":
-      writeFile(outDir / "index.html", page)
+      writeFile(normOut / "index.html", page)
 
   sources.len

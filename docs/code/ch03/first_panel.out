@@ -1,7 +1,7 @@
 min-workers: 4
 source:      orgPolicy (corp-sec)
 notices:     1
-  min-workers: raised by orgPolicy (used=4 discarded=2)
+  min-workers: overridden by orgPolicy (corp-sec) (used=4 discarded=2)
 min-workers=4 [orgPolicy (corp-sec)]
 max-workers=16 [default]
 tls-required=true [orgPolicy (corp-sec)]

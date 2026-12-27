@@ -1,15 +1,15 @@
 # 3. Your First Panel: Ranks, Overlays, and Provenance
 
-Standalone `knobs` covers a single CLI binary. Real systems have multiple authorities competing over shared settings: an organization security baseline, a cluster profile, a tenant preference, an emergency override, or a mix of CLI, environment, TOML, and JSON inputs.
+A standalone `surface` over a `knobs` struct covers a single CLI binary. Real systems have multiple authorities competing over shared settings: an organization security baseline, a cluster profile, a tenant preference, an emergency override, or a mix of CLI, environment, TOML, and JSON inputs.
 
-A **panel** separates *authority resolution* from *wire parsing*. You do not need CLI flags, environment variables, or JSON to use a panel.
+A **panel** lives in pure Layer 1 (`import knobs/core`) and separates *authority resolution* from *wire parsing*. You do not need `std/os`, CLI flags, environment variables, or JSON to define or run a panel.
 
 ## 3.1 Open precedence, overlays, and provenance
 
 <!-- listing: code/ch03/first_panel.nim -->
 ```nim
 # ch03/first_panel.nim
-import knobs
+import knobs/core
 
 knobs PolicyConf:
   minWorkers  int,         "Minimum worker threads.", default = 2
@@ -41,7 +41,7 @@ let tenantOv = KnobOverlay(
   rank: OrgPanel.rank("tenant"),
   name: "team-alpha",
   entries: @[
-    knobEntry("min-workers", 2, overrideMsg = "raised by orgPolicy"),
+    knobEntry("min-workers", 2),
     knobEntry("audit-secret", "sk_live_secret"),
   ],
 )
@@ -58,9 +58,10 @@ echo session.explain()
 
 Key pieces introduced here:
 
-- **`panel OrgPanel(org: PolicyConf):`**: binds one or more `knobs` structs into a composite state struct (`OrgPanelState`, with field `org: PolicyConf`), compiles the law prover at CTFE, and generates `initOrgPanelSession()`, `apply`, `retract`, and `verifyOrgPanel(...)`.
+- **`import knobs/core`**: imports Layer 1 alone—including `knobs`, `panel`, `KnobSession`, `KnobOverlay`, `OverlayBuilder`, and `Secret[T]`—with zero `std/os` or wire-codec dependencies.
+- **`panel OrgPanel(org: PolicyConf):`**: binds one or more `knobs` structs into a composite state struct (`OrgPanelState`, with field `org: PolicyConf`), compiles the law prover at CTFE, and generates `initOrgPanelSession()`, `checkOrgPanelInvariants`, and `verifyOrgPanel(...)` (while universal `session.apply`, `session.retract`, and `session.retractMany` come from `knobs/core`).
 - **`precedence orgPolicy > cluster > tenant > default`**: an open, user-declared total order ending in `default`. Rank names are not hardcoded (`preset` and `mode` are not special built-ins); `OrgPanel.rank("orgPolicy")` checks at compile time that `"orgPolicy"` exists in `OrgPanel`'s precedence list.
-- **`KnobOverlay` and `knobEntry`**: each authority submits a typed batch tagged with `(rank, name)`. Passing `overrideMsg = "raised by orgPolicy"` asks the resolver to record a structured `KnobNotice(kind: nkShadowed)` whenever a strictly higher rank overrides that entry with a different typed value.
+- **`KnobOverlay` and `knobEntry`**: each authority submits a typed batch tagged with `(rank, name)`. Whenever a strictly higher rank overrides a lower rank's entry with a different typed value, the resolver automatically records a structured `KnobNotice(kind: nkShadowed)` with the winning source and `used=... discarded=...` detail.
 - **`static: doAssert verifyOrgPanel(CorpBaseline).isOk()`**: proves a constant baseline overlay at compile time against every parser, rank, law, and `check` invariant before the binary links.
 - **`session.apply([tenantOv, CorpBaseline])`**: replays all active overlays in strict rank order from base state. Even though `tenantOv` is listed first in the array, `orgPolicy` outranks `tenant`, so `[tenantOv, CorpBaseline]` and `[CorpBaseline, tenantOv]` produce the exact same resolved state.
 
@@ -71,7 +72,7 @@ Run `first_panel.nim`:
 min-workers: 4
 source:      orgPolicy (corp-sec)
 notices:     1
-  min-workers: raised by orgPolicy (used=4 discarded=2)
+  min-workers: overridden by orgPolicy (corp-sec) (used=4 discarded=2)
 min-workers=4 [orgPolicy (corp-sec)]
 max-workers=16 [default]
 tls-required=true [orgPolicy (corp-sec)]
@@ -80,17 +81,17 @@ audit-secret=<redacted> [tenant (team-alpha)]
 
 Every dial now carries stamped provenance: `session.source("min-workers")` reports `orgPolicy (corp-sec)`, `session.notices` records that `tenant` requested `2` and received `4`, and `session.explain()` prints the entire live ledger while redacting `audit-secret`.
 
-## 3.2 In-place replacement and atomic rollback
+## 3.2 In-place replacement, retraction, and atomic rollback
 
 Because `KnobSession` replays active overlays from base state in one pass, two operational properties follow naturally:
 
-1. **In-place replacement & retraction:** Applying a new overlay with the exact same `(rank, name)` replaces the old overlay cleanly, and `session.retract(rank, name)` removes a named overlay atomically—dropped keys revert to the next highest authority or base default rather than lingering as stale mutations.
+1. **In-place replacement & retraction:** Applying a new overlay with the exact same `(rank, name)` replaces the old overlay cleanly, and `session.retract(rank, name)` (or batch `session.retractMany([(r1, n1), (r2, n2)])`) removes named overlays atomically—dropped keys revert to the next highest authority or base default rather than lingering as stale mutations.
 2. **Atomic rollback:** If any overlay in a batch fails type parsing, a law check, a `mandatory` lock, or a `check` invariant, `apply` returns `err(...)` and leaves `session.state`, `session.provenance`, `session.notices`, and active overlays completely untouched.
 
 <!-- listing: code/ch03/replace_and_rollback.nim -->
 ```nim
 # ch03/replace_and_rollback.nim
-import knobs
+import knobs/core
 
 knobs WorkerConf:
   minWorkers int, "Minimum workers.", default = 2

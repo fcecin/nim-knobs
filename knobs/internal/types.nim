@@ -3,17 +3,14 @@
 
 {.push raises: [].}
 
-import std/[hashes, strutils, tables, typetraits], results
+import std/[hashes, macros, sets, strutils, tables, typetraits]
+
+import results
 
 export results
 
 template knob*(
-  desc: string,
-  name = "",
-  alias = "",
-  abbr = "",
-  required = false,
-  hidden = false,
+  desc: string, name = "", alias = "", abbr = "", required = false, hidden = false
 ) {.pragma.}
 
 template knobGroup*(prefix = "") {.pragma.}
@@ -24,9 +21,11 @@ template knobOptGroup*(
 
 template knobCheck*(fn: typed) {.pragma.}
 
+template knobCodec*(readFn, codecFn: typed) {.pragma.}
+
 type
   Secret*[T] = object
-    ## Type-level redacted wrapper: `$` always masks non-empty values as `<redacted>`.
+    ## Type-level redacted wrapper: `$` masks non-empty values as `<redacted>`.
     raw: T
 
   KnobScalarKind* {.pure.} = enum
@@ -35,7 +34,6 @@ type
     ksBool
     ksInt
     ksFloat
-    ksJsonObject
 
   KnobScalar* = object
     kind*: KnobScalarKind
@@ -47,18 +45,12 @@ type
 
   KnobRank* = distinct string
 
-  KnobNoticeLevel* {.pure.} = enum
-    knInfo
-    knNotice
-    knWarn
-
   KnobNoticeKind* {.pure.} = enum
     nkShadowed
     nkGateIgnored
-    nkUnknownEnv
+    nkUnknownKey
 
   KnobNotice* = object
-    level*: KnobNoticeLevel
     kind*: KnobNoticeKind
     key*: string
     reason*: string
@@ -69,8 +61,6 @@ type
     val*: KnobVal
     source*: string
     mandatory*: bool
-    overrideLevel*: KnobNoticeLevel
-    overrideMsg*: string
     mandatoryMsg*: string
 
   KnobOverlay* = object
@@ -88,18 +78,44 @@ type
     a*, b*, msg*: string
     aIsBool*, bIsBool*: bool
 
-  KnobKeyMsgRule* = object
-    key*, msg*: string
-
   KnobInvariant*[T] = proc(state: T): Result[void, string] {.noSideEffect, raises: [].}
 
   PrependBucket* = tuple[rank: KnobRank, source: string, val: KnobVal]
 
   KnobMeta* = object
     name*, fieldName*, alias*, abbr*, desc*, typeName*, defaultValue*, parent*: string
-    isBool*, isRepeatable*, required*, hidden*: bool
-    defaultActive*, defaultIrrevocable*, optIrrevocable*: bool
+    isBool*, isRepeatable*, isSecret*, required*, hidden*: bool
+    defaultActive*, defaultIrrevocable*, defaultSetIrrevocable*, seqElemIrrevocable*:
+      bool
     implies*, requires*, conflicts*: seq[string]
+
+  WireFieldKind* {.pure.} = enum
+    wfkValue
+    wfkNone
+    wfkNonFinite
+    wfkSecret
+    wfkSecretEmptySeq
+
+  WireField* = object
+    key*: string
+    kind*: WireFieldKind
+    val*: KnobVal
+
+  KnobReadOp* {.pure.} = enum
+    kroMetas
+    kroReadStr
+    kroFormat
+    kroWireFields
+    kroDiffNames
+
+  KnobCodecOp* {.pure.} = enum
+    kcoValidate
+    kcoApply
+    kcoCompare
+    kcoProbe
+    kcoDiffOverlay
+
+  KnobGroupEntry* = tuple[fieldName, typeName: string, metas: seq[KnobMeta]]
 
   SourcedVal* = object
     source*: string
@@ -109,8 +125,7 @@ type
   KnobProvenance* = Table[string, KnobRank]
 
   PanelSpec* = object
-    precedence*, prepends*, hiddens*: seq[string]
-    removed*: seq[KnobKeyMsgRule]
+    precedence*, prepends*: seq[string]
     implies*: seq[KnobEdge]
     requires*: seq[KnobRequiresRule]
     gates*: seq[KnobEdge]
@@ -118,59 +133,136 @@ type
 
   CompiledPanel* = object
     precedence*: seq[KnobRank]
-    prependKeys*, hiddenKeys*, gateParents*: seq[string]
-    removed*: seq[KnobKeyMsgRule]
+    prependKeys*, gateParents*: seq[string]
     implies*: seq[KnobEdge]
     requires*: seq[KnobRequiresRule]
     gates*: seq[KnobEdge]
     conflicts*: seq[KnobConflictRule]
+    groups*: seq[KnobGroupEntry]
+    allMetas*: seq[KnobMeta]
 
 const krDefault* = KnobRank("default")
 
 func secret*[T](v: T): Secret[T] =
-  Secret[T](raw: v)
-
-func initSecret*[T](v: T): Secret[T] =
-  Secret[T](raw: v)
+  return Secret[T](raw: v)
 
 func reveal*[T](s: Secret[T]): lent T =
-  s.raw
+  return s.raw
+
+macro isSecretTypeMacro(T: typedesc): bool =
+  let secretSym = bindSym"Secret"
+  var seen = initHashSet[string]()
+  proc walk(n: NimNode, depth: int): bool =
+    if depth > 64:
+      return false
+    case n.kind
+    of nnkBracketExpr:
+      if n.len > 0 and n[0].kind == nnkSym:
+        if n[0] == secretSym:
+          return true
+        if n[0].eqIdent("typeDesc") and n.len >= 2:
+          return walk(n[1], depth + 1)
+      let key = "B:" & n.repr
+      if key in seen:
+        return false
+      seen.incl(key)
+      for i in 1 ..< n.len:
+        if walk(n[i], depth + 1):
+          return true
+      if n.len > 0 and n[0].kind == nnkSym and
+          n[0].strVal notin
+          ["seq", "array", "openArray", "set", "range", "Opt", "Result"]:
+        let impl = n.getTypeImpl()
+        if impl.kind != nnkEmpty and impl != n:
+          return walk(impl, depth + 1)
+      return false
+    of nnkSym:
+      if n == secretSym:
+        return true
+      let key = "S:" & n.signatureHash()
+      if key in seen:
+        return false
+      seen.incl(key)
+      let impl = n.getTypeImpl()
+      if impl.kind != nnkEmpty and impl != n:
+        return walk(impl, depth + 1)
+      return false
+    of nnkDistinctTy:
+      if n.len > 0:
+        return walk(n[0], depth + 1)
+      return false
+    of nnkObjectTy:
+      if n[1].kind == nnkOfInherit and n[1].len > 0 and walk(n[1][0], depth + 1):
+        return true
+      if n[2].kind != nnkEmpty:
+        return walk(n[2], depth + 1)
+      return false
+    of nnkRecList, nnkTupleTy, nnkTupleConstr, nnkRefTy, nnkPtrTy:
+      for c in n:
+        if walk(c, depth + 1):
+          return true
+      return false
+    of nnkIdentDefs:
+      if n.len >= 2 and n[^2].kind != nnkEmpty:
+        return walk(n[^2], depth + 1)
+      return false
+    of nnkRecCase:
+      if n.len > 0 and walk(n[0], depth + 1):
+        return true
+      for i in 1 ..< n.len:
+        let br = n[i]
+        if br.kind in {nnkOfBranch, nnkElse} and br.len > 0 and walk(br[^1], depth + 1):
+          return true
+      return false
+    else:
+      return false
+
+  let ti = T.getTypeImpl()
+  return newLit(walk(ti, 0))
+
+template isSecretKnobType*[U](): bool =
+  ## Compile-time check whether `U` is or contains any `Secret[T]` value.
+  isSecretTypeMacro(U)
 
 func `==`*[T](a, b: Secret[T]): bool =
   mixin `==`
-  a.raw == b.raw
+  return a.raw == b.raw
 
 func `$`*[T](s: Secret[T]): string =
   when T is string:
-    if s.raw.len == 0: "" else: "<redacted>"
+    return if s.raw.len == 0: "" else: "<redacted>"
   elif T is seq:
-    if s.raw.len == 0: "[]" else: "<redacted>"
+    return if s.raw.len == 0: "[]" else: "<redacted>"
+  elif T is Secret:
+    return $s.raw
   elif T is Opt:
-    if s.raw.isNone(): "" else: "<redacted>"
+    return
+      if s.raw.isNone():
+        ""
+      else:
+        $Secret[typeof(s.raw.get())](raw: s.raw.get())
   elif T is distinct:
     when compiles(distinctBase(s.raw)):
-      $Secret[typeof(distinctBase(s.raw))](raw: distinctBase(s.raw))
+      return $Secret[typeof(distinctBase(s.raw))](raw: distinctBase(s.raw))
     else:
-      "<redacted>"
+      return "<redacted>"
   else:
-    "<redacted>"
+    return "<redacted>"
 
 func `$`*(r: KnobRank): string =
-  string(r)
+  return string(r)
 
 func `==`*(a, b: KnobRank): bool =
-  string(a) == string(b)
-
-func sameRank*(a, b: KnobRank): bool =
-  string(a) == string(b)
+  return string(a) == string(b)
 
 func hasRank*(ranks: openArray[KnobRank], r: KnobRank): bool =
   for item in ranks:
     if string(item) == string(r):
       return true
   return false
+
 func hash*(r: KnobRank): Hash =
-  hash(string(r))
+  return hash(string(r))
 
 func isValidRankName*(name: string): bool =
   if name.len == 0 or name[0] notin {'a' .. 'z', 'A' .. 'Z', '_'}:
@@ -180,48 +272,89 @@ func isValidRankName*(name: string): bool =
       return false
   return true
 
-func isBlankStr*(s: string): bool =
-  s.strip().len == 0
-
 func `$`*(e: OverlayEntry): string =
   if e.mandatory:
-    "OverlayEntry(key: " & e.key & ", mandatory: true)"
-  else:
-    "OverlayEntry(key: " & e.key & ")"
+    return "OverlayEntry(key: " & e.key & ", mandatory: true)"
+  return "OverlayEntry(key: " & e.key & ")"
 
 func `$`*(ov: KnobOverlay): string =
   var keys = newSeqOfCap[string](ov.entries.len)
   for e in ov.entries:
     keys.add(e.key)
   if ov.name.len > 0:
-    "KnobOverlay(rank: " & $ov.rank & ", name: " & ov.name & ", keys: [" &
+    return
+      "KnobOverlay(rank: " & $ov.rank & ", name: " & ov.name & ", keys: [" &
       keys.join(", ") & "])"
-  else:
-    "KnobOverlay(rank: " & $ov.rank & ", keys: [" & keys.join(", ") & "])"
+  return "KnobOverlay(rank: " & $ov.rank & ", keys: [" & keys.join(", ") & "])"
 
 func knobRaw*(s: string): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksRaw, raw: s)
+  return KnobScalar(kind: KnobScalarKind.ksRaw, raw: s)
 
 func knobStr*(s: string): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksString, raw: s)
+  return KnobScalar(kind: KnobScalarKind.ksString, raw: s)
 
 func knobBool*(b: bool): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksBool, raw: (if b: "true" else: "false"))
+  return KnobScalar(kind: KnobScalarKind.ksBool, raw: (if b: "true" else: "false"))
 
 func knobInt*(rawDigits: string): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksInt, raw: rawDigits)
+  return KnobScalar(kind: KnobScalarKind.ksInt, raw: rawDigits)
 
 func knobFloat*(rawFloat: string): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksFloat, raw: rawFloat)
-
-func knobJsonObject*(rawJson: string): KnobScalar =
-  KnobScalar(kind: KnobScalarKind.ksJsonObject, raw: rawJson)
+  return KnobScalar(kind: KnobScalarKind.ksFloat, raw: rawFloat)
 
 func knobVal*(s: KnobScalar): KnobVal =
-  KnobVal(isSeq: false, items: @[s])
+  return KnobVal(isSeq: false, items: @[s])
 
 func knobSeq*(items: openArray[KnobScalar]): KnobVal =
-  KnobVal(isSeq: true, items: @items)
+  return KnobVal(isSeq: true, items: @items)
+
+func toKnobScalar*(v: bool): KnobScalar =
+  return knobBool(v)
+
+func toKnobScalar*(v: string): KnobScalar =
+  return knobStr(v)
+
+func toKnobScalar*[T: SomeInteger](v: T): KnobScalar =
+  return knobInt($v)
+
+func toKnobScalar*[T: SomeFloat](v: T): KnobScalar =
+  return knobFloat($v)
+
+func toKnobScalar*[E: enum and not bool](v: E): KnobScalar =
+  return knobStr($v)
+
+func toKnobScalar*[T](v: Secret[T]): KnobScalar =
+  mixin toKnobScalar
+  return toKnobScalar(v.reveal())
+
+func toKnobVal*[T](v: T): KnobVal =
+  mixin toKnobScalar
+  when T is KnobVal:
+    return v
+  elif T is Secret:
+    return toKnobVal(v.reveal())
+  elif T is array and compiles(toKnobScalar(v)):
+    return knobVal(toKnobScalar(v))
+  elif T is seq or T is array:
+    var items = newSeqOfCap[KnobScalar](v.len)
+    for item in v:
+      items.add(toKnobScalar(item))
+    return knobSeq(items)
+  else:
+    return knobVal(toKnobScalar(v))
+
+func knobEntry*[T](
+    key: string, val: T, mandatory = false, mandatoryMsg = "", source = ""
+): OverlayEntry =
+  ## Builds an overlay entry from any scalar, `Secret[U]`, `seq[U]`, or `KnobVal`.
+  mixin toKnobVal
+  return OverlayEntry(
+    key: key,
+    val: toKnobVal(val),
+    source: source,
+    mandatory: mandatory,
+    mandatoryMsg: mandatoryMsg,
+  )
 
 func camelToKebab*(s: string): string =
   var res = newStringOfCap(s.len + 4)
@@ -239,7 +372,7 @@ func camelToKebab*(s: string): string =
 
 func normalizeAliasKebab*(s: string): string =
   ## Canonical normalized kebab key for alias collision, env, and rejection tables.
-  camelToKebab(s).toLowerAscii().replace("_", "-")
+  return camelToKebab(s).toLowerAscii().replace("_", "-")
 
 func optNameFor*(prefix, fieldName, explicitName: string): string =
   let base =
@@ -254,75 +387,75 @@ func optNameFor*(prefix, fieldName, explicitName: string): string =
 func optionTypeName*[T](_: typedesc[T]): string =
   ## Explicit primitive branches prevent Nim's generic `$T` alias cache leaks.
   when T is Secret:
-    "Secret[" & optionTypeName(typeof(default(T).reveal())) & "]"
+    return "Secret[" & optionTypeName(typeof(default(T).reveal())) & "]"
   elif T is Opt:
-    "Opt[" & optionTypeName(typeof(default(T).get())) & "]"
+    return "Opt[" & optionTypeName(typeof(default(T).get())) & "]"
   elif T is seq:
-    "seq[" & optionTypeName(typeof(default(T)[0])) & "]"
+    return "seq[" & optionTypeName(typeof(default(T)[0])) & "]"
   elif T is bool:
-    "bool"
+    return "bool"
   elif T is string:
-    "string"
+    return "string"
   elif T is int:
-    "int"
+    return "int"
   elif T is int8:
-    "int8"
+    return "int8"
   elif T is int16:
-    "int16"
+    return "int16"
   elif T is int32:
-    "int32"
+    return "int32"
   elif T is int64:
-    "int64"
+    return "int64"
   elif T is uint:
-    "uint"
+    return "uint"
   elif T is uint8:
-    "uint8"
+    return "uint8"
   elif T is uint16:
-    "uint16"
+    return "uint16"
   elif T is uint32:
-    "uint32"
+    return "uint32"
   elif T is uint64:
-    "uint64"
+    return "uint64"
   elif T is float:
-    "float"
+    return "float"
   elif T is float32:
-    "float32"
+    return "float32"
   elif T is float64:
-    "float64"
+    return "float64"
   else:
-    $T
+    return $T
 
 func optionDefaultStr*[T](v: T): string =
   mixin `$`
   when T is Secret:
-    $v
+    return $v
   elif T is Opt:
     if v.isSome():
-      optionDefaultStr(v.get())
-    else:
-      ""
+      return optionDefaultStr(v.get())
+    return ""
   elif T is seq:
     if v.len == 0:
-      "[]"
-    else:
-      var parts = newSeqOfCap[string](v.len)
-      for elem in v:
-        parts.add(optionDefaultStr(elem))
-      "[" & parts.join(", ") & "]"
+      return "[]"
+    var parts = newSeqOfCap[string](v.len)
+    for elem in v:
+      parts.add(optionDefaultStr(elem))
+    return "[" & parts.join(", ") & "]"
+  elif isSecretKnobType[T]():
+    return "<redacted>"
   elif T is bool:
-    if v: "true" else: "false"
+    return if v: "true" else: "false"
   elif T is string:
-    v
+    return v
   elif T is distinct:
     when compiles($v):
-      $v
+      return $v
     elif compiles(distinctBase(v)):
-      optionDefaultStr(distinctBase(v))
+      return optionDefaultStr(distinctBase(v))
     else:
-      ""
+      return ""
   elif compiles($v):
-    $v
+    return $v
   else:
-    ""
+    return ""
 
 {.pop.}

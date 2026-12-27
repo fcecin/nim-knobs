@@ -1,10 +1,11 @@
 # Package
-version = "0.0.1"
+version = "0.0.2"
 author = "Fabiana Cecin"
 description =
-  "Compile-time-proved hierarchical authority, law, and constraint panels for Nim, with optional CLI, environment, flat TOML, and flat JSON surfaces."
+  "Two-layer compile-time-proved hierarchical authority, law, and constraint panels for Nim (pure Layer 1 core + optional Layer 2 CLI, environment, flat TOML, and flat JSON surfaces)."
 license = "Unlicense"
 skipDirs = @["tests", "examples", "docs", "build", "tmp", "local", "nimbledeps"]
+skipFiles = @["config.nims", "nimble.paths", "nimble.develop"]
 
 # Dependencies
 requires "nim >= 2.2.4"
@@ -22,7 +23,7 @@ const tests = [
   "test_cross_module_no_knobs",
   "test_readme_examples",
   "test_torture_regressions",
-  "test_layer3",
+  "test_surfaces_and_builder",
 ]
 
 const examples = [
@@ -34,12 +35,18 @@ const examples = [
 
 task test, "Run all tests on ORC and REFC":
   for t in tests:
-    exec "nim c -r --mm:orc --threads:on --warning:UnusedImport:on --outdir:build --hints:off tests/" & t & ".nim"
-    exec "nim c -r --mm:refc --threads:on --warning:UnusedImport:on --outdir:build --hints:off tests/" & t & ".nim"
+    exec "nim c -r --mm:orc --threads:on --warning:UnusedImport:on --warningAsError:UnusedImport:on --outdir:build --hints:off tests/" &
+      t & ".nim"
+    exec "nim c -r --mm:refc --threads:on --warning:UnusedImport:on --warningAsError:UnusedImport:on --outdir:build --hints:off tests/" &
+      t & ".nim"
 
 task examples, "Compile and run all examples on ORC":
   for e in examples:
-    exec "nim c -r --mm:orc --threads:on --warning:UnusedImport:on --outdir:build --hints:off examples/" & e & ".nim"
+    exec "nim c -r --mm:orc --threads:on --warning:UnusedImport:on --warningAsError:UnusedImport:on --outdir:build --hints:off examples/" &
+      e & ".nim"
+
+task lint, "Check formatting with nph":
+  exec "nph --check knobs.nim knobs/ examples/ tests/ docs/tools/"
 
 task book, "Compile and run book listings and update Markdown pages":
   exec "nim c -r --mm:orc --threads:on --outdir:build --hints:off docs/tools/book.nim run"

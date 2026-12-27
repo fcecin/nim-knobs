@@ -89,9 +89,10 @@ proc sourceFiles(): seq[string] =
   result.sort()
 
 func isAbsPathPrefix(prefix: string): bool =
-  prefix.startsWith("/") or prefix.startsWith("\\\\") or
-    (prefix.len >= 3 and prefix[0].isAlphaAscii and prefix[1] == ':' and
-     prefix[2] in {'\\', '/'})
+  prefix.startsWith("/") or prefix.startsWith("\\\\") or (
+    prefix.len >= 3 and prefix[0].isAlphaAscii and prefix[1] == ':' and
+    prefix[2] in {'\\', '/'}
+  )
 
 func cutPaths(text: string): string =
   ## Strips local repository root prefixes and shortens absolute Nim paths to basenames.
@@ -270,14 +271,15 @@ type Marker = object
   kind, path, first, last: string
 
 func attribute(line, name: string): string =
-  let start = line.find(name & "=\"")
+  let needle = " " & name & "=\""
+  let start = line.find(needle)
   if start < 0:
     return ""
-  let open = start + name.len + 2
+  let open = start + needle.len
   let close = line.find('"', open)
   if close < 0:
     return ""
-  line[open ..< close]
+  return line[open ..< close]
 
 func marker(line: string): Marker =
   ## The marker of the line. The kind is empty when the line is not a marker.

@@ -1,6 +1,4 @@
-## Standalone-only `knobs` module (NO `panel` in this file!) to prove `parse`,
-## `parseToml`, `loadToml`, and `load` resolve custom `parseKnobScalar` in the
-## defining module without callers importing `knobs/net` or custom parsers.
+## Standalone `knobs` module verifying custom parsers resolve in the defining module.
 
 {.push raises: [].}
 
@@ -20,13 +18,21 @@ func parseKnobScalar*(
   return ok(StandaloneToken(raw))
 
 knobs StandaloneRemoteConf:
-  prog "standaloneremote"
-  toml via = configFile
   configFile string, "Config file."
   host IpAddress, "Bind host.", default = static parseIpAddress("127.0.0.1")
   port Port, "Bind port.", default = Port(9001)
   timeout Seconds, "Timeout.", default = Seconds(12)
   token Secret[StandaloneToken], "Auth token."
+
+surface StandaloneRemoteCli(StandaloneRemoteConf):
+  prog "standaloneremote"
+  speaks cli, toml(via = configFile)
+
+proc parseStandaloneToml*(text: string): Result[StandaloneRemoteConf, string] =
+  return StandaloneRemoteConf.parseToml(text, tomlFlag = "config-file")
+
+proc loadStandaloneToml*(path: string): Result[StandaloneRemoteConf, string] =
+  return StandaloneRemoteConf.loadToml(path, tomlFlag = "config-file")
 
 knobs SelectiveMacroBank:
   val int, "Value.", default = 7

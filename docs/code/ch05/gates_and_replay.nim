@@ -1,5 +1,5 @@
 # ch05/gates_and_replay.nim
-import knobs
+import knobs/core
 
 knobs TlsConf:
   tls     bool,   "Enable TLS."
@@ -12,6 +12,7 @@ panel TlsPanel(t: TlsConf):
   laws:
     tls ?> {tlsCert, tlsKey}
     tlsCert --> tlsKey
+    tlsKey --> tlsCert
 
 var session = initTlsPanelSession()
 

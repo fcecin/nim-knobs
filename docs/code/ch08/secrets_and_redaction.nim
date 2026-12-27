@@ -1,14 +1,17 @@
 # ch08/secrets_and_redaction.nim
+import std/strutils
 import knobs
 
 knobs SecretConf:
-  prog "vault"
-  version "1.0.0"
-
   apiToken Secret[string], "API bearer token.", abbr = "t"
   host     string,         "Bind host.",        default = "127.0.0.1"
 
-let loaded = SecretConf.parse(
+surface SecretCli(SecretConf):
+  prog "vault"
+  version "1.0.0"
+  speaks cli
+
+let loaded = loadSecretCli(
   args = @["--api-token=1", "--host=127.0.0.1"],
   readEnv = false,
 ).valueOr:
@@ -23,10 +26,11 @@ echo sess.explain()
 echo "reveal:  ", sess.state.apiToken.reveal()
 
 # Unknown option values are stripped before formatting diagnostics.
-let splitUnknown = SecretConf.parse(args = @["--api-tokne=SUPERSECRET"], readEnv = false)
+let splitUnknown = loadSecretCli(args = @["--api-tokne=SUPERSECRET"], readEnv = false)
 echo "split typo: ", splitUnknown.error()
 
-# `diff` also inherits Secret[T] redaction automatically.
+# `overlays()`, `toToml()`, and `toJson()` inherit Secret[T] redaction too.
 let rotated = SecretConf(apiToken: secret("sk_live_probe_999"), host: "127.0.0.1")
-doAssert "sk_live_probe_999" notin diff(sess.state, rotated)
-echo "diff:    ", diff(sess.state, rotated)
+doAssert "sk_live_probe_999" notin toToml(rotated)
+doAssert "sk_live_probe_999" notin toJson(rotated)
+echo "diff keys: ", diff(sess.state, rotated)

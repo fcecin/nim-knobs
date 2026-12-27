@@ -3,30 +3,33 @@
 import results, knobs
 
 knobs CrossModCfg:
-  prog "crossmod"
-  version "1.0.0"
   port uint16, "Port.", default = 8000'u16
   token Secret[string], "Secret token."
   tags seq[string], "Tags."
 
+surface CrossCfgCli(CrossModCfg):
+  prog "crossmod"
+  version "1.0.0"
+  speaks cli
+
 panel CrossModPanel(cfg: CrossModCfg):
   precedence cli > policy > default
 
-  surface CrossCli:
-    prog "crossmod"
-    speaks cli
-    admits CrossModCfg
+surface CrossCli(CrossModPanel):
+  prog "crossmod"
+  speaks cli
+  admits CrossModCfg
 
 proc loadCrossCfg*(T: type CrossModCfg, args: openArray[string]): Result[T, string] =
-  let l = ?CrossModCfg.parse(args, readEnv = false)
+  let l = ?loadCrossCfgCli(args, readEnv = false)
   case l.kind
   of KnobLoadKind.klLoaded:
-    ok(l.session.state)
+    return ok(l.session.state)
   of KnobLoadKind.klHelp, KnobLoadKind.klVersion:
-    err("meta")
+    return err("meta")
 
 proc loadCrossToml*(T: type CrossModCfg, text: string): Result[T, string] =
-  CrossModCfg.parseToml(text)
+  return CrossModCfg.parseToml(text)
 
 proc runCrossPanel*(
     T: type CrossModPanelState, args: openArray[string]
@@ -43,8 +46,8 @@ proc runCrossPanel*(
       )
     )
     ?sess.retract(CrossModPanel.rank("policy"), "pol")
-    ok(sess.explain() & "|" & $sess)
+    return ok(sess.explain() & "|" & $sess)
   of KnobLoadKind.klHelp, KnobLoadKind.klVersion:
-    err("meta")
+    return err("meta")
 
 {.pop.}

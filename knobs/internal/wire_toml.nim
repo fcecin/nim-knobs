@@ -1,9 +1,13 @@
-## Pure-Nim strict flat TOML 1.0 subset reader (zero external TOML dependency).
+## Pure-Nim strict flat TOML 1.0 reader, standalone loaders, and redacted serializer.
+## Zero external TOML dependency.
 
 {.push raises: [].}
 
-import std/[os, sets, strutils, tables, unicode], results
-import ./[parsers, types, wire_json]
+import std/[os, sets, strutils, tables, unicode]
+
+import results
+
+import ./[parsers, reflect, resolver, types, wire_json]
 
 const
   MaxTomlBytes* = 16 * 1024 * 1024
@@ -17,10 +21,14 @@ type TomlCursor = object
   line: int
 
 func atEnd(c: TomlCursor): bool {.inline.} =
-  c.pos >= c.src.len
+  return c.pos >= c.src.len
 
 func peek(c: TomlCursor, offset = 0): char {.inline.} =
-  if c.pos + offset < c.src.len: c.src[c.pos + offset] else: '\0'
+  return
+    if c.pos + offset < c.src.len:
+      c.src[c.pos + offset]
+    else:
+      '\0'
 
 proc skipSpaces(c: var TomlCursor) =
   while not c.atEnd() and c.src[c.pos] in {' ', '\t'}:
@@ -326,13 +334,29 @@ proc parseTomlNumberOrBool(c: var TomlCursor): Result[KnobScalar, string] =
 
   if hasFloatMark:
     let expIdx = body.find({'e', 'E'})
-    let mantissa = if expIdx >= 0: body[0 ..< expIdx] else: body
-    let expPart = if expIdx >= 0: body[expIdx + 1 .. ^1] else: ""
+    let mantissa =
+      if expIdx >= 0:
+        body[0 ..< expIdx]
+      else:
+        body
+    let expPart =
+      if expIdx >= 0:
+        body[expIdx + 1 .. ^1]
+      else:
+        ""
     let dotIdx = mantissa.find('.')
     if dotIdx >= 0 and mantissa.find('.', dotIdx + 1) >= 0:
       return err("invalid TOML float")
-    let intPart = if dotIdx >= 0: mantissa[0 ..< dotIdx] else: mantissa
-    let fracPart = if dotIdx >= 0: mantissa[dotIdx + 1 .. ^1] else: ""
+    let intPart =
+      if dotIdx >= 0:
+        mantissa[0 ..< dotIdx]
+      else:
+        mantissa
+    let fracPart =
+      if dotIdx >= 0:
+        mantissa[dotIdx + 1 .. ^1]
+      else:
+        ""
     if intPart.len == 0 or (dotIdx >= 0 and fracPart.len == 0):
       return err("invalid TOML float")
     let cleanInt = ?stripTomlUnderscores(intPart, {'0' .. '9'})
@@ -360,7 +384,14 @@ proc parseTomlNumberOrBool(c: var TomlCursor): Result[KnobScalar, string] =
   let digits = ?stripTomlUnderscores(body, {'0' .. '9'})
   if digits.len > 1 and digits[0] == '0':
     return err("leading zeros are not allowed in TOML integers")
-  return ok(knobInt(if isNeg: "-" & digits else: digits))
+  return ok(
+    knobInt(
+      if isNeg:
+        "-" & digits
+      else:
+        digits
+    )
+  )
 
 proc parseTomlScalar(c: var TomlCursor): Result[KnobScalar, string] =
   c.skipSpaces()
@@ -382,7 +413,10 @@ proc parseTomlKey(c: var TomlCursor): Result[string, string] =
     return err("unexpected EOF reading TOML key")
   let ch = c.src[c.pos]
   if ch == '[':
-    return err("nested TOML tables are not supported at line " & $c.line)
+    return err(
+      "nested TOML tables are not supported (use flat kebab-case keys) at line " &
+        $c.line
+    )
   if ch == '"':
     if c.peek(1) == '"' and c.peek(2) == '"':
       return err("multiline keys are not valid TOML")
@@ -400,19 +434,19 @@ proc parseTomlKey(c: var TomlCursor): Result[string, string] =
 
 proc parseTomlFlat*(
     content: string,
+    maxBytes = MaxTomlBytes,
     maxEntries = MaxTomlEntries,
     maxArrayItems = MaxTomlArrayItems,
     maxTotalItems = MaxTomlTotalItems,
 ): Result[seq[tuple[key: string, isArray: bool, items: seq[KnobScalar]]], string] =
   ## Parses a flat TOML document (no `[table]` headers, dotted keys, or duplicates).
+  if content.len > maxBytes:
+    return err("TOML document exceeds size limit")
   if not isValidUtf8Strict(content):
     return err("invalid UTF-8 in TOML document")
   let startPos =
     if content.len >= 3 and content[0] == '\xEF' and content[1] == '\xBB' and
-        content[2] == '\xBF':
-      3
-    else:
-      0
+        content[2] == '\xBF': 3 else: 0
   var c = TomlCursor(src: content, pos: startPos, line: 1)
   var entries: seq[tuple[key: string, isArray: bool, items: seq[KnobScalar]]]
   var seenRaw = initHashSet[string]()
@@ -428,7 +462,7 @@ proc parseTomlFlat*(
     seenRaw.incl(key)
     c.skipSpaces()
     if c.peek() == '.':
-      return err("nested TOML tables are not supported")
+      return err("nested TOML tables are not supported (use flat kebab-case keys)")
     if c.peek() != '=':
       return err("expected '=' after key at line " & $c.line)
     c.pos.inc()
@@ -465,7 +499,9 @@ proc parseTomlFlat*(
     ?c.skipToEol()
   return ok(entries)
 
-proc readBoundedTomlFile*(path: string, maxBytes = MaxTomlBytes): Result[string, string] =
+proc readBoundedTomlFile*(
+    path: string, maxBytes = MaxTomlBytes
+): Result[string, string] =
   try:
     let info = getFileInfo(path, followSymlink = true)
     if info.kind != pcFile or info.isSpecial:
@@ -486,7 +522,7 @@ proc readBoundedTomlFile*(path: string, maxBytes = MaxTomlBytes): Result[string,
       let n = f.readBuffer(addr buf[0], buf.len)
       if n <= 0:
         break
-      if content.len + n > maxBytes:
+      if n > maxBytes - content.len:
         return err("could not read config file '" & path & "': file exceeds size limit")
       let oldLen = content.len
       content.setLen(oldLen + n)
@@ -501,14 +537,14 @@ proc parseTomlToValues*(
     aliasToFlag: Table[string, string],
     sourceLabel = "<toml>",
     ignoreUnknown = false,
-    tomlFlag = "config-file",
+    tomlFlag = "",
     rejectedFlags: Table[string, string] = initTable[string, string](),
     tomlRank = KnobRank("toml"),
     maxBytes = MaxTomlBytes,
 ): Result[Table[string, SourcedVal], string] =
   if content.len > maxBytes:
     return err("invalid TOML in '" & sourceLabel & "': document exceeds size limit")
-  let entries = parseTomlFlat(content).valueOr:
+  let entries = parseTomlFlat(content, maxBytes = maxBytes).valueOr:
     return err("invalid TOML in '" & sourceLabel & "': " & error)
   var values: Table[string, SourcedVal]
   for (rawKey, isArr, items) in entries:
@@ -545,13 +581,13 @@ proc readTomlFileValues*(
     knownFlags, repeatableFlags: HashSet[string],
     aliasToFlag: Table[string, string],
     ignoreUnknown = false,
-    tomlFlag = "config-file",
+    tomlFlag = "",
     rejectedFlags: Table[string, string] = initTable[string, string](),
     tomlRank = KnobRank("toml"),
     maxBytes = MaxTomlBytes,
 ): Result[Table[string, SourcedVal], string] =
   let content = ?readBoundedTomlFile(path, maxBytes)
-  parseTomlToValues(
+  return parseTomlToValues(
     content,
     knownFlags,
     repeatableFlags,
@@ -563,5 +599,210 @@ proc readTomlFileValues*(
     tomlRank = tomlRank,
     maxBytes = maxBytes,
   )
+
+# --- Standalone TOML loaders (single engine via Layer 1 `resolver`) -----------
+
+func buildTomlFlagSets(
+    metas: openArray[KnobMeta]
+): tuple[
+  knownFlags, repeatableFlags: HashSet[string], aliasToFlag: Table[string, string]
+] =
+  var knownFlags, repeatableFlags = initHashSet[string]()
+  var aliasToFlag = initTable[string, string]()
+  for m in metas:
+    knownFlags.incl(m.name)
+    if m.isRepeatable:
+      repeatableFlags.incl(m.name)
+  for m in metas:
+    if m.alias.len > 0:
+      let lowAlias = m.alias.toLowerAscii()
+      if lowAlias != m.name and lowAlias notin knownFlags:
+        aliasToFlag[lowAlias] = m.name
+      let aKebab = normalizeAliasKebab(m.alias)
+      if aKebab.len > 0 and aKebab != m.name and aKebab notin knownFlags and
+          not aliasToFlag.hasKey(aKebab):
+        aliasToFlag[aKebab] = m.name
+  return (knownFlags, repeatableFlags, aliasToFlag)
+
+proc applyTomlOverlay*[T](
+    initVal: T,
+    tomlVals: Table[string, SourcedVal],
+    optMetas: openArray[KnobMeta],
+    invariant: KnobInvariant[T] = nil,
+): Result[T, string] =
+  let panel = CompiledPanel(precedence: @[KnobRank("toml"), krDefault])
+  var entries = newSeqOfCap[OverlayEntry](tomlVals.len)
+  for k, sv in tomlVals.pairs():
+    entries.add(OverlayEntry(key: k, val: sv.val, source: sv.source))
+  var sess = ?initSession(
+    panel, initVal, metas = optMetas, invariant = invariant, validate = false
+  )
+  let ovs =
+    if entries.len > 0:
+      @[KnobOverlay(rank: KnobRank("toml"), name: "toml", entries: entries)]
+    else:
+      @[]
+  ?panel.apply(sess, ovs, invariant = invariant, validate = true)
+  return ok(sess.state)
+
+proc parseToml*[T](
+    initVal: T,
+    content: string,
+    metas: openArray[KnobMeta] = @[],
+    ignoreUnknown = false,
+    tomlFlag = "",
+    invariant: KnobInvariant[T] = nil,
+): Result[T, string] =
+  ## Parses a flat TOML string into `initVal` through Layer 1 validation.
+  let optMetas =
+    if metas.len > 0:
+      @metas
+    else:
+      schemaMetas(initVal)
+  let (knownFlags, repeatableFlags, aliasToFlag) = buildTomlFlagSets(optMetas)
+  let tomlVals = ?parseTomlToValues(
+    content,
+    knownFlags,
+    repeatableFlags,
+    aliasToFlag,
+    sourceLabel = "<toml>",
+    ignoreUnknown = ignoreUnknown,
+    tomlFlag = tomlFlag,
+    tomlRank = KnobRank("toml"),
+  )
+  return applyTomlOverlay(initVal, tomlVals, optMetas, invariant = invariant)
+
+proc loadToml*[T](
+    initVal: T,
+    path: string,
+    metas: openArray[KnobMeta] = @[],
+    ignoreUnknown = false,
+    tomlFlag = "",
+    invariant: KnobInvariant[T] = nil,
+): Result[T, string] =
+  ## Reads a bounded regular TOML file into `initVal` through Layer 1 validation.
+  let optMetas =
+    if metas.len > 0:
+      @metas
+    else:
+      schemaMetas(initVal)
+  let (knownFlags, repeatableFlags, aliasToFlag) = buildTomlFlagSets(optMetas)
+  let tomlVals = ?readTomlFileValues(
+    path,
+    knownFlags,
+    repeatableFlags,
+    aliasToFlag,
+    ignoreUnknown = ignoreUnknown,
+    tomlFlag = tomlFlag,
+    tomlRank = KnobRank("toml"),
+  )
+  return applyTomlOverlay(initVal, tomlVals, optMetas, invariant = invariant)
+
+proc parseToml*[T](
+    _: typedesc[T],
+    content: string,
+    metas: openArray[KnobMeta] = @[],
+    ignoreUnknown = false,
+    tomlFlag = "",
+    invariant: KnobInvariant[T] = nil,
+): Result[T, string] =
+  return parseToml(
+    T(),
+    content,
+    metas = metas,
+    ignoreUnknown = ignoreUnknown,
+    tomlFlag = tomlFlag,
+    invariant = invariant,
+  )
+
+proc loadToml*[T](
+    _: typedesc[T],
+    path: string,
+    metas: openArray[KnobMeta] = @[],
+    ignoreUnknown = false,
+    tomlFlag = "",
+    invariant: KnobInvariant[T] = nil,
+): Result[T, string] =
+  return loadToml(
+    T(),
+    path,
+    metas = metas,
+    ignoreUnknown = ignoreUnknown,
+    tomlFlag = tomlFlag,
+    invariant = invariant,
+  )
+
+# --- Redacted flat TOML 1.0 serializer (`toToml`) -----------------------------
+
+func escapeTomlStr(s: string): string =
+  var res = newStringOfCap(s.len + 2)
+  res.add('"')
+  for ch in s:
+    case ch
+    of '"':
+      res.add("\\\"")
+    of '\\':
+      res.add("\\\\")
+    of '\b':
+      res.add("\\b")
+    of '\f':
+      res.add("\\f")
+    of '\n':
+      res.add("\\n")
+    of '\r':
+      res.add("\\r")
+    of '\t':
+      res.add("\\t")
+    else:
+      if ord(ch) < 0x20 or ord(ch) == 0x7F:
+        res.add("\\u00" & toHex(ord(ch), 2))
+      else:
+        res.add(ch)
+  res.add('"')
+  return res
+
+func formatTomlScalar(s: KnobScalar): string =
+  case s.kind
+  of KnobScalarKind.ksBool, KnobScalarKind.ksInt:
+    return s.raw
+  of KnobScalarKind.ksFloat:
+    if isNonFiniteFloatScalar(s):
+      return ""
+    return s.raw
+  of KnobScalarKind.ksRaw, KnobScalarKind.ksString:
+    return escapeTomlStr(s.raw)
+
+func formatTomlFields(fields: openArray[WireField]): string =
+  var lines = newSeqOfCap[string](fields.len)
+  for f in fields:
+    case f.kind
+    of WireFieldKind.wfkNone, WireFieldKind.wfkNonFinite:
+      continue
+    of WireFieldKind.wfkSecretEmptySeq:
+      lines.add(f.key & " = []")
+    of WireFieldKind.wfkSecret:
+      lines.add(f.key & " = " & escapeTomlStr(f.val.items[0].raw))
+    of WireFieldKind.wfkValue:
+      if f.val.isSeq:
+        var parts = newSeqOfCap[string](f.val.items.len)
+        for item in f.val.items:
+          if not isNonFiniteFloatScalar(item):
+            parts.add(formatTomlScalar(item))
+        lines.add(f.key & " = [" & parts.join(", ") & "]")
+      elif f.val.items.len > 0 and not isNonFiniteFloatScalar(f.val.items[0]):
+        lines.add(f.key & " = " & formatTomlScalar(f.val.items[0]))
+  if lines.len == 0:
+    return ""
+  return lines.join("\n") & "\n"
+
+func toToml*[T](obj: T): string =
+  ## Serializes a struct or panel state to flat TOML 1.0 with redacted secrets.
+  var fields: seq[WireField]
+  collectWireFields(obj, fields)
+  return formatTomlFields(fields)
+
+func toToml*[T](s: KnobSession[T]): string =
+  ## Serializes a `KnobSession[T]` state to flat TOML 1.0 with redacted secrets.
+  return formatTomlFields(collectSessionWireFields(s))
 
 {.pop.}

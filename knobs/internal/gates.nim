@@ -3,6 +3,7 @@
 {.push raises: [].}
 
 import std/tables
+
 import ./types
 
 func panelGateParentMap*(
@@ -18,12 +19,12 @@ func panelGateParentMap*(
   return parentOf
 
 func knobGateDepth*(parentOf: Table[string, string], key: string): int =
-  var d = 0
+  var depth = 0
   var cur = parentOf.getOrDefault(key)
-  while cur.len > 0 and d <= parentOf.len:
-    d.inc()
+  while cur.len > 0 and depth <= parentOf.len:
+    depth.inc()
     cur = parentOf.getOrDefault(cur)
-  return d
+  return depth
 
 func isGateAncestor*(gMap: Table[string, string], node, candAnc: string): bool =
   var cur = gMap.getOrDefault(node)
@@ -37,9 +38,11 @@ func isGateAncestor*(gMap: Table[string, string], node, candAnc: string): bool =
 
 func gateAncestors*(parentOf: Table[string, string], key: string): seq[string] =
   ## Returns gate ancestors from immediate parent upward.
+  var ancestors: seq[string]
   var cur = parentOf.getOrDefault(key)
-  while cur.len > 0 and result.len <= parentOf.len:
-    result.add(cur)
+  while cur.len > 0 and ancestors.len <= parentOf.len:
+    ancestors.add(cur)
     cur = parentOf.getOrDefault(cur)
+  return ancestors
 
 {.pop.}

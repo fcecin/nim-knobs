@@ -61,7 +61,7 @@ At 50 settings and 4 authorities, that approach breaks down along four axes:
 | **Competing defaults** | Struct init sets `port = 8080`, CLI `--help` documents `8080`, embedded JSON wrapper sets `port = 0`. | Changing one site drifts the others; tests on each wrapper pass in isolation while production binds the wrong port. |
 | **Precedence drift** | `applyCli`, `applyEnv`, `applyToml`, `applyPreset` mutate one struct in sequence. | Reordering two function calls inverts precedence; replacing a runtime policy leaves stale fields behind from the previous one. |
 | **Scattered laws** | Mutual exclusions (`ephemeral` vs `dataDir`), implications (`mtls` enables `tls`), and range checks live in procedural `if`s. | Nothing checks whether two defaults and a law contradict each other before deployment, or whether a surface exposes `tlsCert` without `tls`. |
-| **Leak-prone diagnostics** | Unknown-flag handlers echo `argv` verbatim; log scrubbers run string `.replace(secret, "<redacted>")`. | Glued tokens (`--api-tokenSECRET`) hit stderr; short staging secrets (`"1"`, `"on"`) corrupt unrelated log lines. |
+| **Leak-prone diagnostics** | Unknown-flag handlers echo `argv` verbatim; log scrubbers run string `.replace(secret, "<redacted>")`. | Flag values (`--api-token=SECRET` or glued `-tSECRET`) hit stderr; short staging secrets (`"1"`, `"on"`) corrupt unrelated log lines. |
 
 ## 1.3 Separating authority from wire parsing
 

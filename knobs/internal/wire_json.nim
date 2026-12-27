@@ -1,10 +1,14 @@
-## Pure-Nim strict RFC 8259 streaming flat JSON reader (zero `std/json`, zero `std/parsejson`).
-## Immune to NUL truncation, lone UTF-16 surrogate smuggling, comments, and `--mm:refc` aliasing.
+## Pure-Nim strict RFC 8259 streaming flat JSON reader and redacted serializer.
+## Zero `std/json`, zero `std/parsejson`, zero `std/streams`.
+## Rejects NUL truncation, lone surrogates, duplicate keys, comments, and REFC aliasing.
 
 {.push raises: [].}
 
-import std/unicode, results
-import ./types
+import std/[sets, strutils, unicode]
+
+import results
+
+import ./[reflect, resolver, types]
 
 const
   MaxJsonBytes* = 16 * 1024 * 1024
@@ -76,7 +80,7 @@ type JsonCursor = object
   pos: int
 
 func atEnd(c: JsonCursor): bool {.inline.} =
-  c.pos >= c.src.len
+  return c.pos >= c.src.len
 
 proc skipWs(c: var JsonCursor) =
   while c.pos < c.src.len and c.src[c.pos] in {' ', '\t', '\r', '\n'}:
@@ -147,8 +151,7 @@ proc parseJsonString(c: var JsonCursor): Result[string, string] =
           c.pos.inc(4)
           if lo < 0xDC00'u32 or lo > 0xDFFF'u32:
             return err("invalid UTF-16 surrogate pair in JSON string")
-          let combined =
-            0x10000'u32 + ((cp - 0xD800'u32) shl 10) + (lo - 0xDC00'u32)
+          let combined = 0x10000'u32 + ((cp - 0xD800'u32) shl 10) + (lo - 0xDC00'u32)
           res.add($Rune(combined))
         elif cp >= 0xDC00'u32 and cp <= 0xDFFF'u32:
           return err("lone UTF-16 low surrogate in JSON string")
@@ -212,9 +215,14 @@ proc parseJsonKeyword(c: var JsonCursor, kw: string): bool =
   c.pos.inc(kw.len)
   return true
 
-proc skipJsonValue(c: var JsonCursor, depth = 0): Result[void, string] =
+proc skipJsonValue(
+    c: var JsonCursor, remainingItems: var int, depth = 0
+): Result[void, string] =
   if depth > MaxJsonNesting:
     return err("JSON nesting too deep")
+  if remainingItems <= 0:
+    return err("input exceeds maximum item limit")
+  remainingItems.dec()
   c.skipWs()
   if c.atEnd():
     return err("unexpected EOF in JSON value")
@@ -243,16 +251,20 @@ proc skipJsonValue(c: var JsonCursor, depth = 0): Result[void, string] =
     if not c.atEnd() and c.src[c.pos] == '}':
       c.pos.inc()
       return ok()
+    var seenNested = initHashSet[string]()
     while true:
       c.skipWs()
       if c.atEnd() or c.src[c.pos] != '"':
         return err("expected JSON object key")
-      discard ?c.parseJsonString()
+      let k = ?c.parseJsonString()
+      if k in seenNested:
+        return err("duplicate JSON key")
+      seenNested.incl(k)
       c.skipWs()
       if c.atEnd() or c.src[c.pos] != ':':
         return err("expected ':' in JSON object")
       c.pos.inc()
-      ?c.skipJsonValue(depth + 1)
+      ?c.skipJsonValue(remainingItems, depth + 1)
       c.skipWs()
       if c.atEnd():
         return err("unterminated JSON object")
@@ -273,7 +285,7 @@ proc skipJsonValue(c: var JsonCursor, depth = 0): Result[void, string] =
       c.pos.inc()
       return ok()
     while true:
-      ?c.skipJsonValue(depth + 1)
+      ?c.skipJsonValue(remainingItems, depth + 1)
       c.skipWs()
       if c.atEnd():
         return err("unterminated JSON array")
@@ -315,8 +327,8 @@ proc readJsonScalar(c: var JsonCursor): Result[KnobScalar, string] =
     return err("expected scalar value inside JSON array")
 
 proc readFlatJsonArray(
-    c: var JsonCursor, maxItems = MaxJsonArrayItems, allowObjects = false
-): Result[tuple[kind: FlatJsonKind, val: KnobVal, count: int], string] =
+    c: var JsonCursor, remainingItems: var int, maxItems = MaxJsonArrayItems
+): Result[tuple[kind: FlatJsonKind, val: KnobVal], string] =
   c.pos.inc()
   c.skipWs()
   var items: seq[KnobScalar]
@@ -324,7 +336,10 @@ proc readFlatJsonArray(
   var count = 0
   if not c.atEnd() and c.src[c.pos] == ']':
     c.pos.inc()
-    return ok((FlatJsonKind.fjkValue, knobSeq(items), 0))
+    if remainingItems <= 0:
+      return err("input exceeds maximum item limit")
+    remainingItems.dec()
+    return ok((FlatJsonKind.fjkValue, knobSeq(items)))
   while true:
     c.skipWs()
     if c.atEnd():
@@ -332,14 +347,13 @@ proc readFlatJsonArray(
     if count >= maxItems:
       return err("JSON array exceeds maximum element limit")
     count.inc()
-    if not isBad and allowObjects and c.src[c.pos] == '{':
-      let objStart = c.pos
-      ?c.skipJsonValue(depth = 1)
-      items.add(knobJsonObject(c.src[objStart ..< c.pos]))
-    elif isBad or c.src[c.pos] in {'{', '[', 'n'}:
+    if isBad or c.src[c.pos] in {'{', '[', 'n'}:
       isBad = true
-      ?c.skipJsonValue(depth = 1)
+      ?c.skipJsonValue(remainingItems, depth = 1)
     else:
+      if remainingItems <= 0:
+        return err("input exceeds maximum item limit")
+      remainingItems.dec()
       items.add(?c.readJsonScalar())
     c.skipWs()
     if c.atEnd():
@@ -355,8 +369,8 @@ proc readFlatJsonArray(
     else:
       return err("expected ',' or ']' in JSON array")
   if isBad:
-    return ok((FlatJsonKind.fjkBadArray, KnobVal(), count))
-  return ok((FlatJsonKind.fjkValue, knobSeq(items), count))
+    return ok((FlatJsonKind.fjkBadArray, KnobVal()))
+  return ok((FlatJsonKind.fjkValue, knobSeq(items)))
 
 proc parseJsonScalarArray*(
     raw: string,
@@ -373,7 +387,8 @@ proc parseJsonScalarArray*(
   c.skipWs()
   if c.atEnd() or c.src[c.pos] != '[':
     return err("expected a JSON array")
-  let parsed = ?c.readFlatJsonArray(maxItems = maxItems)
+  var rem = maxItems
+  let parsed = ?c.readFlatJsonArray(rem, maxItems = maxItems)
   if parsed.kind == FlatJsonKind.fjkBadArray:
     return err(nestedErrMsg)
   c.skipWs()
@@ -387,7 +402,7 @@ proc parseJsonFlatObject*(
     maxEntries = MaxJsonEntries,
     maxTotalItems = MaxJsonTotalItems,
 ): Result[seq[FlatJsonEntry], string] =
-  ## Strictly streams a top-level RFC 8259 JSON object preserving raw uint64 digits.
+  ## Streams a flat RFC 8259 JSON object with duplicate checks and item bounds.
   if jsonStr.len > maxBytes:
     return err("invalid JSON: input exceeds maximum size limit")
   if not isValidUtf8Strict(jsonStr):
@@ -399,7 +414,8 @@ proc parseJsonFlatObject*(
   c.pos.inc()
   c.skipWs()
   var entries: seq[FlatJsonEntry]
-  var totalItems = 0
+  var seenRaw = initHashSet[string]()
+  var remainingItems = maxTotalItems
   if not c.atEnd() and c.src[c.pos] == '}':
     c.pos.inc()
     c.skipWs()
@@ -412,6 +428,9 @@ proc parseJsonFlatObject*(
       return err("invalid JSON: expected string key")
     let key = c.parseJsonString().valueOr:
       return err("invalid JSON: " & error)
+    if key in seenRaw:
+      return err("invalid JSON: duplicate key")
+    seenRaw.incl(key)
     c.skipWs()
     if c.atEnd() or c.src[c.pos] != ':':
       return err("invalid JSON: expected ':' after key")
@@ -425,37 +444,27 @@ proc parseJsonFlatObject*(
     of 'n':
       if not c.parseJsonKeyword("null"):
         return err("invalid JSON: malformed token")
-      totalItems.inc()
-      if totalItems > maxTotalItems:
+      if remainingItems <= 0:
         return err("invalid JSON: input exceeds maximum item limit")
+      remainingItems.dec()
       entries.add((key, FlatJsonKind.fjkNull, KnobVal()))
     of '{':
-      let objStart = c.pos
-      let skipRes = c.skipJsonValue(depth = 0)
+      let skipRes = c.skipJsonValue(remainingItems, depth = 0)
       if skipRes.isErr():
         return err("invalid JSON: " & skipRes.error())
-      totalItems.inc()
-      if totalItems > maxTotalItems:
-        return err("invalid JSON: input exceeds maximum item limit")
-      entries.add(
-        (key, FlatJsonKind.fjkObject, knobVal(knobJsonObject(c.src[objStart ..< c.pos])))
-      )
+      entries.add((key, FlatJsonKind.fjkObject, KnobVal()))
     of '[':
-      let remaining = max(0, maxTotalItems - totalItems)
       let arr = c.readFlatJsonArray(
-        maxItems = min(MaxJsonArrayItems, remaining), allowObjects = true
+        remainingItems, maxItems = min(MaxJsonArrayItems, remainingItems)
       ).valueOr:
         return err("invalid JSON array: " & error)
-      totalItems.inc(max(1, arr.count))
-      if totalItems > maxTotalItems:
-        return err("invalid JSON: input exceeds maximum item limit")
       entries.add((key, arr.kind, arr.val))
     of '"', '-', '0' .. '9', 't', 'f':
+      if remainingItems <= 0:
+        return err("invalid JSON: input exceeds maximum item limit")
+      remainingItems.dec()
       let sc = c.readJsonScalar().valueOr:
         return err("invalid JSON value: " & error)
-      totalItems.inc()
-      if totalItems > maxTotalItems:
-        return err("invalid JSON: input exceeds maximum item limit")
       entries.add((key, FlatJsonKind.fjkValue, knobVal(sc)))
     else:
       return err("invalid JSON value")
@@ -476,5 +485,80 @@ proc parseJsonFlatObject*(
   if not c.atEnd():
     return err("invalid JSON: unexpected trailing tokens")
   return ok(entries)
+
+# --- Redacted RFC 8259 flat JSON serializer (`toJson`) ------------------------
+
+func escapeJsonStr(s: string): string =
+  var res = newStringOfCap(s.len + 2)
+  res.add('"')
+  for ch in s:
+    case ch
+    of '"':
+      res.add("\\\"")
+    of '\\':
+      res.add("\\\\")
+    of '\b':
+      res.add("\\b")
+    of '\f':
+      res.add("\\f")
+    of '\n':
+      res.add("\\n")
+    of '\r':
+      res.add("\\r")
+    of '\t':
+      res.add("\\t")
+    else:
+      if ord(ch) < 0x20:
+        res.add("\\u00" & toHex(ord(ch), 2))
+      else:
+        res.add(ch)
+  res.add('"')
+  return res
+
+func formatJsonScalar(s: KnobScalar): string =
+  case s.kind
+  of KnobScalarKind.ksBool, KnobScalarKind.ksInt:
+    return s.raw
+  of KnobScalarKind.ksFloat:
+    if isNonFiniteFloatScalar(s):
+      return "null"
+    return s.raw
+  of KnobScalarKind.ksRaw, KnobScalarKind.ksString:
+    return escapeJsonStr(s.raw)
+
+func formatJsonFields(fields: openArray[WireField]): string =
+  var parts = newSeqOfCap[string](fields.len)
+  for f in fields:
+    case f.kind
+    of WireFieldKind.wfkNone, WireFieldKind.wfkNonFinite:
+      parts.add(escapeJsonStr(f.key) & ": null")
+    of WireFieldKind.wfkSecretEmptySeq:
+      parts.add(escapeJsonStr(f.key) & ": []")
+    of WireFieldKind.wfkSecret:
+      parts.add(escapeJsonStr(f.key) & ": " & escapeJsonStr(f.val.items[0].raw))
+    of WireFieldKind.wfkValue:
+      if f.val.isSeq:
+        var elems = newSeqOfCap[string](f.val.items.len)
+        for item in f.val.items:
+          if not isNonFiniteFloatScalar(item):
+            elems.add(formatJsonScalar(item))
+        parts.add(escapeJsonStr(f.key) & ": [" & elems.join(", ") & "]")
+      elif f.val.items.len > 0:
+        parts.add(escapeJsonStr(f.key) & ": " & formatJsonScalar(f.val.items[0]))
+      else:
+        parts.add(escapeJsonStr(f.key) & ": null")
+  if parts.len == 0:
+    return "{}"
+  return "{\n  " & parts.join(",\n  ") & "\n}"
+
+func toJson*[T](obj: T): string =
+  ## Serializes a struct or panel state to flat RFC 8259 JSON with redacted secrets.
+  var fields: seq[WireField]
+  collectWireFields(obj, fields)
+  return formatJsonFields(fields)
+
+func toJson*[T](s: KnobSession[T]): string =
+  ## Serializes a `KnobSession[T]` state to flat RFC 8259 JSON with redacted secrets.
+  return formatJsonFields(collectSessionWireFields(s))
 
 {.pop.}

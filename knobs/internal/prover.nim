@@ -4,6 +4,7 @@
 {.push raises: [].}
 
 import std/[sets, strutils, tables]
+
 import ./[gates, reflect, types]
 
 func matchesGlob*(pattern, text: string): bool =
@@ -34,7 +35,7 @@ type PanelNameIndex* = object
 
 func expandTarget*(
     raw: string, idx: PanelNameIndex, skipSelf = ""
-): seq[string] =
+): seq[string] {.compileTime.} =
   ## Resolves an exact canonical knob name, group name, field/alias ref, or glob.
   if idx.byName.hasKey(raw):
     return @[raw]
@@ -42,7 +43,11 @@ func expandTarget*(
     return idx.groupNames.getOrDefault(raw)
   if idx.refToName.hasKey(raw):
     return @[idx.refToName.getOrDefault(raw)]
-  let pat = if '*' in raw: raw else: camelToKebab(raw)
+  let pat =
+    if '*' in raw:
+      raw
+    else:
+      camelToKebab(raw)
   if '*' notin pat:
     if idx.byName.hasKey(pat):
       return @[pat]
@@ -58,7 +63,7 @@ func expandTarget*(
   doAssert matched.len > 0, "panel glob matches zero knobs: '" & pat & "'"
   return matched
 
-func assertAcyclic(edges: openArray[KnobEdge], label: string) =
+func assertAcyclic(edges: openArray[KnobEdge], label: string) {.compileTime.} =
   var adj: Table[string, seq[string]]
   var state: Table[string, int]
   for (u, v) in edges:
@@ -77,12 +82,14 @@ func assertAcyclic(edges: openArray[KnobEdge], label: string) =
 
 func collectGroups*(
     groups: openArray[(string, string, seq[KnobMeta])]
-): PanelNameIndex =
-  var
-    idx = PanelNameIndex(ambiguousRefs: initHashSet[string]())
-    ambiguousTypeNames = initHashSet[string]()
-  for (fieldName, typeName, metas) in groups:
-    var names: seq[string]
+): PanelNameIndex {.compileTime.} =
+  var idx = PanelNameIndex(ambiguousRefs: initHashSet[string]())
+  var groupNamesBySlot = newSeq[seq[string]](groups.len)
+  var fieldNameSet = initHashSet[string]()
+
+  # Pass 1: register knob names and explicit group field names before type names.
+  for i, (fieldName, _, metas) in groups:
+    var names = newSeqOfCap[string](metas.len)
     for m in metas:
       doAssert not idx.byName.hasKey(m.name),
         "duplicate knob across panel groups: '" & m.name & "'"
@@ -90,30 +97,34 @@ func collectGroups*(
       idx.allMetas.add(m)
       idx.allNames.add(m.name)
       names.add(m.name)
-    doAssert not idx.groupNames.hasKey(fieldName),
-      "duplicate panel group name: '" & fieldName & "'"
-    idx.groupNames[fieldName] = names
-    if typeName.len > 0 and typeName != fieldName:
-      if typeName in ambiguousTypeNames:
-        discard
-      elif idx.groupNames.hasKey(typeName):
-        var isField = false
-        for (fn, _, _) in groups:
-          if fn == typeName:
-            isField = true
-            break
-        if not isField:
-          idx.groupNames.del(typeName)
-          ambiguousTypeNames.incl(typeName)
-          idx.ambiguousRefs.incl(typeName)
-      else:
-        idx.groupNames[typeName] = names
+    groupNamesBySlot[i] = names
+    if fieldName.len > 0:
+      doAssert not idx.groupNames.hasKey(fieldName),
+        "duplicate panel group name: '" & fieldName & "'"
+      idx.groupNames[fieldName] = names
+      fieldNameSet.incl(fieldName)
+
+  # Pass 2: register distinct type names (unless shadowing an explicit field name).
+  var ambiguousTypeNames = initHashSet[string]()
+  for i, (fieldName, typeName, _) in groups:
+    if typeName.len == 0 or typeName == fieldName or typeName in fieldNameSet:
+      continue
+    if typeName in ambiguousTypeNames:
+      continue
+    if idx.groupNames.hasKey(typeName):
+      idx.groupNames.del(typeName)
+      ambiguousTypeNames.incl(typeName)
+      idx.ambiguousRefs.incl(typeName)
+    else:
+      idx.groupNames[typeName] = groupNamesBySlot[i]
 
   for (fieldName, typeName, _) in groups:
-    doAssert not idx.byName.hasKey(fieldName) and
-      not idx.byName.hasKey(camelToKebab(fieldName)),
-      "panel group name collides with knob: '" & fieldName & "'"
-    if typeName.len > 0 and typeName notin ambiguousTypeNames:
+    if fieldName.len > 0:
+      doAssert not idx.byName.hasKey(fieldName) and
+        not idx.byName.hasKey(camelToKebab(fieldName)),
+        "panel group name collides with knob: '" & fieldName & "'"
+    if typeName.len > 0 and typeName notin ambiguousTypeNames and
+        typeName notin fieldNameSet and fieldName.len > 0:
       doAssert not idx.byName.hasKey(typeName) and
         not idx.byName.hasKey(camelToKebab(typeName)),
         "panel group type name collides with knob: '" & typeName & "'"
@@ -164,7 +175,7 @@ func forcedClosure*(
 func enrichPanelMetas*(
     panel: CompiledPanel, metas: openArray[KnobMeta]
 ): seq[KnobMeta] =
-  ## Annotates `KnobMeta` entries with panel-level hidden flags and compiled graph laws.
+  ## Annotates `KnobMeta` entries with compiled graph laws.
   let parentOf = panelGateParentMap(panel)
   var impliesMap, requiresMap, conflictsMap: Table[string, seq[string]]
   for (src, dst) in panel.implies:
@@ -178,64 +189,45 @@ func enrichPanelMetas*(
       conflictsMap.mgetOrPut(c.a, @[]).add(c.b)
     if c.a notin conflictsMap.getOrDefault(c.b):
       conflictsMap.mgetOrPut(c.b, @[]).add(c.a)
-  result = newSeqOfCap[KnobMeta](metas.len)
+  var enriched = newSeqOfCap[KnobMeta](metas.len)
   for m in metas:
     var em = m
-    em.hidden = m.hidden or (m.name in panel.hiddenKeys)
     if parentOf.hasKey(m.name):
       em.parent = parentOf.getOrDefault(m.name)
     em.implies = impliesMap.getOrDefault(m.name)
     em.requires = requiresMap.getOrDefault(m.name)
     em.conflicts = conflictsMap.getOrDefault(m.name)
-    result.add(em)
+    enriched.add(em)
+  return enriched
 
-func validatePrecedence(rawRanks: openArray[string]): seq[KnobRank] =
+func validatePrecedence(rawRanks: openArray[string]): seq[KnobRank] {.compileTime.} =
   doAssert rawRanks.len > 0, "panel must declare precedence"
   var seenRanks = initHashSet[string]()
+  var ranks = newSeqOfCap[KnobRank](rawRanks.len)
   for rStr in rawRanks:
     doAssert isValidRankName(rStr), "invalid precedence rank name: '" & rStr & "'"
     let low = rStr.toLowerAscii()
     doAssert low notin seenRanks, "duplicate precedence rank: '" & rStr & "'"
     seenRanks.incl(low)
-    result.add(KnobRank(rStr))
+    ranks.add(KnobRank(rStr))
   if "default" in seenRanks:
-    doAssert string(result[^1]).toLowerAscii() == "default",
+    doAssert string(ranks[^1]).toLowerAscii() == "default",
       "panel precedence must place 'default' last"
-    doAssert result[^1] == krDefault, "panel default rank must be lowercase 'default'"
-
-func validateRemovedKeys(
-    removed: openArray[KnobKeyMsgRule], allMetas: openArray[KnobMeta]
-) =
-  var liveKeys = initHashSet[string]()
-  for m in allMetas:
-    let lowName = m.name.toLowerAscii()
-    liveKeys.incl(lowName)
-    liveKeys.incl(lowName.replace("-", ""))
-    if m.alias.len > 0:
-      liveKeys.incl(m.alias.toLowerAscii())
-      let normA = normalizeAliasKebab(m.alias)
-      liveKeys.incl(normA)
-      liveKeys.incl(normA.replace("-", ""))
-    if m.abbr.len > 0:
-      liveKeys.incl(m.abbr.toLowerAscii())
-  var seenRemoved = initHashSet[string]()
-  for rem in removed:
-    doAssert rem.key.strip().len > 0, "panel removed key must not be empty"
-    let low = rem.key.toLowerAscii()
-    let kebab = normalizeAliasKebab(rem.key)
-    for variant in [low, low.replace("_", "-"), kebab, kebab.replace("-", "")]:
-      doAssert variant notin liveKeys,
-        "panel removed key collides with live knob: '" & rem.key & "'"
-    let dashless = kebab.replace("-", "")
-    doAssert kebab notin seenRemoved and dashless notin seenRemoved,
-      "duplicate panel removed key: '" & rem.key & "'"
-    seenRemoved.incl(kebab)
-    seenRemoved.incl(dashless)
+    doAssert ranks[^1] == krDefault, "panel default rank must be lowercase 'default'"
+  return ranks
 
 func proveNoTransitiveGateCycles(
-    gateParentMap: Table[string, string], impliesMap: Table[string, seq[string]]
-) =
+    gateParents: openArray[string],
+    gateParentMap: Table[string, string],
+    impliesMap: Table[string, seq[string]],
+) {.compileTime.} =
+  var gateParentSet = initHashSet[string]()
+  for gp in gateParents:
+    gateParentSet.incl(gp)
+  var gateUnlockEdges: seq[KnobEdge]
+  var seenUnlock = initHashSet[KnobEdge]()
   for child in gateParentMap.keys():
+    let childAncs = gateAncestors(gateParentMap, child)
     var stack = impliesMap.getOrDefault(child)
     var visited = initHashSet[string]()
     while stack.len > 0:
@@ -246,19 +238,28 @@ func proveNoTransitiveGateCycles(
       doAssert not isGateAncestor(gateParentMap, child, cur),
         "gated child '" & child & "' cannot transitively imply its own gate ancestor '" &
           cur & "'"
+      if cur in gateParentSet:
+        for anc in childAncs:
+          let edge = (anc, cur)
+          if edge notin seenUnlock:
+            seenUnlock.incl(edge)
+            gateUnlockEdges.add(edge)
       for nxt in impliesMap.getOrDefault(cur):
         if nxt notin visited:
           stack.add(nxt)
       let gp = gateParentMap.getOrDefault(cur)
-      if gp.len > 0 and gp notin visited and not isGateAncestor(gateParentMap, child, gp):
+      if gp.len > 0 and gp notin visited and not isGateAncestor(
+        gateParentMap, child, gp
+      ):
         stack.add(gp)
+  assertAcyclic(gateUnlockEdges, "gate-unlock (?> + ==>)")
 
 func proveConflictFreedom(
     idx: PanelNameIndex,
     impliesMap, requiresMap: Table[string, seq[string]],
     gateParentMap: Table[string, string],
     conflictRules: openArray[KnobConflictRule],
-) =
+) {.compileTime.} =
   if conflictRules.len == 0:
     return
   var panelReqSeeds: seq[string]
@@ -291,30 +292,20 @@ func proveConflictFreedom(
 
 func compilePanel*(
     spec: PanelSpec, groups: openArray[(string, string, seq[KnobMeta])]
-): CompiledPanel =
+): CompiledPanel {.compileTime.} =
   ## Compiles and proves a pure Layer 1 `PanelSpec` against group schemas at CTFE.
   let idx = collectGroups(groups)
   let precedence = validatePrecedence(spec.precedence)
-  validateRemovedKeys(spec.removed, idx.allMetas)
 
-  template expandSet(pats: seq[string], requireSeq = false): seq[string] =
-    var dst: seq[string]
-    for p in pats:
-      for k in expandTarget(p, idx):
-        if requireSeq:
-          doAssert idx.byName.getOrDefault(k).isRepeatable,
-            "prepend requires seq knob: '" & k & "'"
-        if k notin dst:
-          dst.add(k)
-    dst
+  var prependKeys: seq[string]
+  for p in spec.prepends:
+    for k in expandTarget(p, idx):
+      doAssert idx.byName.getOrDefault(k).isRepeatable,
+        "prepend requires seq knob: '" & k & "'"
+      if k notin prependKeys:
+        prependKeys.add(k)
 
-  let prependKeys = expandSet(spec.prepends, requireSeq = true)
-  var hiddenKeys = expandSet(spec.hiddens)
-  for m in idx.allMetas:
-    if m.hidden and m.name notin hiddenKeys:
-      hiddenKeys.add(m.name)
-
-  var impliesEdges, reqEdges, gateEdges: seq[KnobEdge]
+  var impliesEdges, gateEdges: seq[KnobEdge]
   var requiresRules: seq[KnobRequiresRule]
   var conflictRules: seq[KnobConflictRule]
   var impliesMap, requiresMap: Table[string, seq[string]]
@@ -333,7 +324,8 @@ func compilePanel*(
     let rhs = expandTarget(r, idx)
     doAssert lhs.len > 0 and rhs.len > 0, "implies rule matches zero knobs"
     for f in lhs:
-      doAssert idx.byName.getOrDefault(f).isBool, "implies source must be bool: '" & f & "'"
+      doAssert idx.byName.getOrDefault(f).isBool,
+        "implies source must be bool: '" & f & "'"
       for t in rhs:
         doAssert idx.byName.getOrDefault(t).isBool,
           "implies target must be bool: '" & t & "'"
@@ -355,7 +347,6 @@ func compilePanel*(
         doAssert f != t, "requires cannot self-target: '" & f & "'"
         doAssert not isGateAncestor(gateParentMap, f, t),
           "conflicting gate and requires rule between '" & f & "' and '" & t & "'"
-        reqEdges.add((f, t))
         requiresRules.add(
           KnobRequiresRule(
             src: f, dst: t, msg: rule.msg, srcIsBool: fm.isBool, dstIsBool: tm.isBool
@@ -397,7 +388,11 @@ func compilePanel*(
       for b in rhs:
         let bm = idx.byName.getOrDefault(b)
         doAssert a != b, "conflict cannot self-target: '" & a & "'"
-        let pairKey = if a < b: a & "\0" & b else: b & "\0" & a
+        let pairKey =
+          if a < b:
+            a & "\0" & b
+          else:
+            b & "\0" & a
         if pairKey notin seenConflicts:
           seenConflicts.incl(pairKey)
           conflictRules.add(
@@ -406,24 +401,60 @@ func compilePanel*(
             )
           )
 
-  proveNoTransitiveGateCycles(gateParentMap, impliesMap)
+  # `implies` (`==>`) and `gates` (`?>`) drive fixpoint loops, so both must be acyclic.
+  # Mutual `requires` (`a --> b` and `b --> a`) is checked without loops.
+  proveNoTransitiveGateCycles(gateParents, gateParentMap, impliesMap)
   assertAcyclic(impliesEdges, "implies (==>)")
-  assertAcyclic(reqEdges, "requires (-->)")
   assertAcyclic(gateEdges, "gates (?>)")
   assertAcyclic(impliesEdges & gateEdges, "implies + gates")
-  assertAcyclic(impliesEdges & reqEdges, "implies + requires")
   proveConflictFreedom(idx, impliesMap, requiresMap, gateParentMap, conflictRules)
 
-  return CompiledPanel(
+  var compiled = CompiledPanel(
     precedence: precedence,
     prependKeys: prependKeys,
-    hiddenKeys: hiddenKeys,
     gateParents: gateParents,
-    removed: spec.removed,
     implies: impliesEdges,
     requires: requiresRules,
     gates: gateEdges,
     conflicts: conflictRules,
+    groups: @groups,
   )
+  compiled.allMetas = enrichPanelMetas(compiled, idx.allMetas)
+  return compiled
+
+func assertPanelMatchesState*[TargetState](
+    panel: static CompiledPanel
+) {.compileTime.} =
+  ## Proves `TargetState` matches `panel.allMetas` by schema, defaults, and gates.
+  let stateMetas = schemaMetas(default(TargetState))
+  assertSchemaUnique(stateMetas)
+  var stateByName = initTable[string, KnobMeta]()
+  for sm in stateMetas:
+    stateByName[sm.name] = sm
+  var panelNames = initHashSet[string]()
+  for pm in panel.allMetas:
+    panelNames.incl(pm.name)
+    doAssert stateByName.hasKey(pm.name),
+      "panel knob '" & pm.name & "' does not exist on target state " & $TargetState
+    let sm = stateByName.getOrDefault(pm.name)
+    doAssert sm.typeName == pm.typeName and sm.isBool == pm.isBool and
+      sm.isRepeatable == pm.isRepeatable and sm.isSecret == pm.isSecret,
+      "panel knob '" & pm.name & "' type '" & pm.typeName & "' does not match " &
+        $TargetState & " field type '" & sm.typeName & "'"
+    doAssert sm.required == pm.required and sm.defaultActive == pm.defaultActive and
+      sm.defaultIrrevocable == pm.defaultIrrevocable and
+      sm.defaultSetIrrevocable == pm.defaultSetIrrevocable and
+      sm.seqElemIrrevocable == pm.seqElemIrrevocable and
+      sm.defaultValue == pm.defaultValue,
+      "panel knob '" & pm.name & "' required/default metadata does not match " &
+        $TargetState
+    if sm.parent.len > 0:
+      doAssert pm.parent == sm.parent,
+        "panel knob '" & pm.name & "' gate parent '" & pm.parent & "' does not match " &
+          $TargetState & " structural optGroup gate '" & sm.parent & "'"
+  for name in stateByName.keys():
+    doAssert name in panelNames,
+      "target state " & $TargetState & " has knob '" & name &
+        "' not declared in panel groups"
 
 {.pop.}

@@ -6,7 +6,7 @@ import knobs
 import ./helper_custom_bank as hcb
 from ./helper_custom_bank import
   CheckedRemoteBank, CustomToken, RemoteAppConf, RemotePanel, initRemotePanelSession,
-  loadRemoteCli, `==`, parse, apply, `$`
+  loadRemoteAppCli, loadRemoteCli, `==`, `$`
 
 type AliasCheckedBank = CheckedRemoteBank
 
@@ -39,13 +39,32 @@ const BadAliasOv =
 static:
   doAssert verifyAliasOnlyPanel(BadAliasOv).isErr()
 
+# Downstream surfaces and panel over `hcb` without `knobs/net` or `knobs/scalars`.
+surface DownstreamPanelCli(hcb.RemotePanel):
+  prog "downpanel"
+  speaks cli
+  admits RemoteAppConf
+
+surface DownstreamStandaloneCli(hcb.RemoteAppConf):
+  prog "downstandalone"
+  speaks cli
+
+panel DownstreamComposed(app: hcb.RemoteAppConf):
+  precedence orgPolicy > default
+
+surface DownstreamPlainNetCli(hcb.PlainNetPanel):
+  prog "plainnet"
+  speaks cli
+  admits PlainNetConf
+
 suite "cross-module caller mixin isolation, type-bound check invariants, and root namespace":
-  test "RemoteAppConf.parse, KnobSession.apply, and Secret[CustomToken] isolate custom parsers":
-    let res = RemoteAppConf.parse(
-      @["--host=::1", "--port=443", "--token=tok_abc123"], readEnv = false
-    )
-    check res.isOk()
-    let loaded = res.get()
+  test "loadRemoteAppCli, KnobSession.apply, and Secret[CustomToken] isolate custom parsers":
+    let loaded = loadRemoteAppCli(
+      @["--host=::1", "--port=443", "--timeout=45s", "--token=tok_abc123"],
+      readEnv = false,
+    ).valueOr:
+      raiseAssert error
+    require loaded.kind == KnobLoadKind.klLoaded
     check:
       loaded.session.state.token.reveal() == CustomToken("tok_abc123")
       "tok_abc123" notin $loaded.session.state
@@ -53,12 +72,129 @@ suite "cross-module caller mixin isolation, type-bound check invariants, and roo
       "tok_abc123" notin $loaded.session.state.token
       "<redacted>" in $loaded.session.state
       "<redacted>" in $loaded
+      # Cross-module `$loaded`, `$session`, and `explain()` keep defining-module `$`.
+      "host=::1" in $loaded
+      "timeout=45s" in $loaded
+      "host=::1" in $loaded.session
+      "timeout=45s" in $loaded.session
+      "host=::1" in loaded.session.explain()
+      "timeout=45s" in loaded.session.explain()
 
-    let bad = RemoteAppConf.parse(@["--token=badsecret999"], readEnv = false)
+    # Cross-module `toToml` and `toJson` keep `IpAddress`, `Port`, and `Seconds`.
+    let crossToml = toToml(loaded.session.state)
+    let crossJson = toJson(loaded.session.state)
+    let sessToml = toToml(loaded.session)
+    let sessJson = toJson(loaded.session)
+    check:
+      "host = \"::1\"" in crossToml
+      "port = 443" in crossToml
+      "timeout = 45" in crossToml
+      "tok_abc123" notin crossToml
+      "\"host\": \"::1\"" in crossJson
+      "\"port\": 443" in crossJson
+      "\"timeout\": 45" in crossJson
+      "tok_abc123" notin crossJson
+      sessToml == crossToml
+      sessJson == crossJson
+
+    # Downstream surfaces over imported panels/structs work without extra imports.
+    let downPanelRes = loadDownstreamPanelCli(
+      @["--host=2001:db8::1", "--port=8443", "--timeout=15s", "--token=tok_down1"],
+      readEnv = false,
+    ).valueOr:
+      raiseAssert error
+    require downPanelRes.kind == KnobLoadKind.klLoaded
+    check:
+      downPanelRes.session.state.app.token.reveal() == CustomToken("tok_down1")
+      "host=2001:db8::1" in $downPanelRes
+      "timeout=15s" in downPanelRes.session.explain()
+
+    let downStandRes = loadDownstreamStandaloneCli(
+      @["--host=10.0.0.2", "--port=443", "--timeout=20s", "--token=tok_down2"],
+      readEnv = false,
+    ).valueOr:
+      raiseAssert error
+    require downStandRes.kind == KnobLoadKind.klLoaded
+    check:
+      downStandRes.session.state.token.reveal() == CustomToken("tok_down2")
+      "host=10.0.0.2" in $downStandRes
+      "timeout=20s" in $downStandRes
+
+    var downCompSess = initDownstreamComposedSession()
+    check downCompSess
+      .apply(
+        KnobOverlay(
+          rank: DownstreamComposed.rank("orgPolicy"),
+          entries: @[
+            knobEntry("host", "10.0.0.9"),
+            knobEntry("port", 8443),
+            knobEntry("timeout", "25s"),
+            knobEntry("token", "tok_down3"),
+          ],
+        )
+      )
+      .isOk()
+    check:
+      downCompSess.state.app.token.reveal() == CustomToken("tok_down3")
+      "host=10.0.0.9" in $downCompSess
+      "timeout=25s" in $downCompSess
+
+    # Plain `{.knob.}` struct wrapped in `panel` preserves defining-module codecs too.
+    let plainNetRes = loadDownstreamPlainNetCli(
+      @["--host=::1", "--port=8443", "--timeout=12s", "--token=tok_plain1"],
+      readEnv = false,
+    ).valueOr:
+      raiseAssert error
+    require plainNetRes.kind == KnobLoadKind.klLoaded
+    let plainToml = toToml(plainNetRes.session.state)
+    let plainJson = toJson(plainNetRes.session.state)
+    let plainSessToml = toToml(plainNetRes.session)
+    let plainSessJson = toJson(plainNetRes.session)
+    check:
+      plainNetRes.session.state.n.token.reveal() == CustomToken("tok_plain1")
+      "host=::1" in $plainNetRes
+      "timeout=12s" in plainNetRes.session.explain()
+      "tok_plain1" notin $plainNetRes
+      "host = \"::1\"" in plainToml
+      "port = 8443" in plainToml
+      "timeout = 12" in plainToml
+      "tok_plain1" notin plainToml
+      "\"host\": \"::1\"" in plainJson
+      "\"port\": 8443" in plainJson
+      "\"timeout\": 12" in plainJson
+      "tok_plain1" notin plainJson
+      plainSessToml == plainToml
+      plainSessJson == plainJson
+
+    let parsedCrossToml = hcb.RemoteAppConf.parseToml(
+      "host = \"10.0.0.5\"\nport = 8443\ntimeout = 20\ntoken = \"tok_toml\"\n"
+    ).valueOr:
+      raiseAssert error
+    check:
+      parsedCrossToml.token.reveal() == CustomToken("tok_toml")
+      "host=10.0.0.5" in $parsedCrossToml
+      "timeout=20s" in $parsedCrossToml
+
+    # Standalone `surface` sessions support universal `apply` and `retract` too.
+    var standaloneSess = loaded.session
+    check standaloneSess
+      .apply(
+        KnobOverlay(
+          rank: krJson,
+          name: "override",
+          entries: @[knobEntry("host", "10.0.0.9"), knobEntry("timeout", "90s")],
+        )
+      )
+      .isOk()
+    check:
+      "host=::1" in $standaloneSess # cli outranks json
+      standaloneSess.retract(krJson, "override").isOk()
+
+    let bad = loadRemoteAppCli(@["--token=badsecret999"], readEnv = false)
     check:
       bad.isErr()
-      "badsecret999" notin bad.error()
-      "invalid secret value" in bad.error()
+      "badsecret999" notin bad.errorOr("")
+      "invalid secret value" in bad.errorOr("")
 
     # Pure Layer 1 KnobSession works with zero CLI/JSON/net imports!
     var sess = initRemotePanelSession()
@@ -76,7 +212,21 @@ suite "cross-module caller mixin isolation, type-bound check invariants, and roo
       "orgPolicy (corp-prod)" in sess.explain()
 
     # Unified `loaded.session.apply` preserves `check` invariants and mixin isolation.
-    var pLoaded = loadRemoteCli(@["--host=::1"], readEnv = false).get()
+    var pLoaded = loadRemoteCli(@["--host=::1", "--tag=PROD"], readEnv = false).valueOr:
+      raiseAssert error
+    require pLoaded.kind == KnobLoadKind.klLoaded
+    # Defining-module custom `==` on `RemoteTag` works cross-module in `diff` and locks.
+    check:
+      diff(RemoteAppConf(), pLoaded.session.state.app) == @["host"]
+      pLoaded.session
+        .apply(
+          KnobOverlay(
+            rank: RemotePanel.rank("orgPolicy"),
+            name: "tag-lock",
+            entries: @[knobEntry("tag", "prod", mandatory = true)],
+          )
+        )
+        .isOk()
     check pLoaded.session.apply(policy).isOk()
     check:
       pLoaded.session.state.app.token.reveal() == CustomToken("tok_from_policy")
@@ -96,9 +246,16 @@ suite "cross-module caller mixin isolation, type-bound check invariants, and roo
     var aliSess = initAliasOnlyPanelSession()
     check aliSess.apply(BadAliasOv).isErr()
 
-    # Root namespace hygiene: internal helpers and `std/sets` stay unexported.
+    # Root namespace keeps internal helpers, `WireCodec`, `Seconds`, and `sets` private.
     check:
       compiles(PanelSpec(precedence: @["cli"]))
+      compiles(compilePanel)
+      compiles(initSession)
+      compiles(KnobLoadKind.klLoaded)
+      not compiles(Seconds(1))
+      not compiles(WireCodec)
+      not compiles(initSurfaceSession)
+      not compiles(compileSurface)
       not compiles(parseJsonFlatObject("{}"))
       not compiles(parseTomlFlat(""))
       not compiles(buildFlagSets(@[]))

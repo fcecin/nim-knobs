@@ -1,5 +1,5 @@
 # ch03/replace_and_rollback.nim
-import knobs
+import knobs/core
 
 knobs WorkerConf:
   minWorkers int, "Minimum workers.", default = 2

@@ -11,6 +11,6 @@ panel BrokenSurfacePanel(t: TlsConf):
   laws:
     tls ?> tlsCert
 
-  surface MissingGateJson:
-    speaks json
-    admits tlsCert
+surface MissingGateJson(BrokenSurfacePanel):
+  speaks json
+  admits tlsCert

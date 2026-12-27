@@ -40,7 +40,10 @@ const CorePanel* = compilePanel(
     prepends: @["allow-cidrs"],
     implies: @[("mtls", "tls")],
     gates: @[("tls", "tls-cert"), ("tls", "tls-key")],
-    requires: @[KnobRequiresRule(src: "tls-cert", dst: "tls-key")],
+    requires: @[
+      KnobRequiresRule(src: "tls-cert", dst: "tls-key"),
+      KnobRequiresRule(src: "tls-key", dst: "tls-cert"),
+    ],
     conflicts: @[
       KnobConflictRule(
         a: "ephemeral", b: "data-dir", msg: "ephemeral conflicts with data-dir"
@@ -74,18 +77,38 @@ const BadCheckOv = KnobOverlay(
   rank: OrgRank, entries: @[knobEntry("token", "tok_x"), knobEntry("min-workers", 99)]
 )
 
+knobs CoreDslBank:
+  minCap int, "Min cap.", default = 1
+  maxCap int, "Max cap.", default = 8
+  check minCap <= maxCap:
+    "min-cap cannot exceed max-cap"
+
+panel CoreDslPanel(b: CoreDslBank):
+  precedence fleet > service > default
+
 static:
   doAssert CorePanel.verify(CoreState(), GoodBaseline, invariant = checkCore).isOk()
   doAssert CorePanel.verify(CoreState(), BadMissingReq, invariant = checkCore).isErr()
   doAssert CorePanel.verify(CoreState(), BadCheckOv, invariant = checkCore).isErr()
+  doAssert verifyCoreDslPanel(
+    KnobOverlay(rank: CoreDslPanel.rank("fleet"), entries: @[knobEntry("min-cap", 4)])
+  )
+    .isOk()
+  doAssert verifyCoreDslPanel(
+    KnobOverlay(rank: CoreDslPanel.rank("fleet"), entries: @[knobEntry("min-cap", 99)])
+  )
+    .isErr()
 
 suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs":
-  test "sessions, batch apply, named reload, retract, mandatory prepend, Secret[T], priv, and purity":
-    var s = CorePanel.initSession(CoreState(), invariant = checkCore).get()
+  test "sessions, batch apply, named reload, retract, retractMany, OverlayBuilder, Secret[T], transactional priv, and purity":
+    var s = CorePanel.initSession(CoreState(), invariant = checkCore).valueOr:
+      raiseAssert error
 
     # Layer 1 purity: wire ranks and lexicographic `cmp` on `KnobRank` are absent.
     check:
+      compiles(krDefault)
       not compiles(krCli)
+      compiles(cmp(string(OrgRank), string(TenantRank)))
       not compiles(cmp(OrgRank, TenantRank))
       outranks(CorePanel.precedence, OrgRank, TenantRank)
       not outranks(CorePanel.precedence, TenantRank, OrgRank)
@@ -100,17 +123,16 @@ suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs
         knobEntry("tls-cert", "/etc/tls/a.pem"),
       ],
     )
-    let orgHighMin = KnobOverlay(
-      rank: OrgRank,
-      name: "policy-1",
-      entries: @[
-        knobEntry("min-workers", 6),
-        knobEntry("allow-cidrs", @["10.0.0.0/8"], mandatory = true),
-        knobEntry("ports", [80, 443]),
-        knobEntry("weights", [0.5, 1.5]),
-      ],
-    )
+    var orgBuilder =
+      initOverlayBuilder(CoreState, CorePanel, "orgPolicy", name = "policy-1")
+    orgBuilder.emit("min-workers", 6)
+    orgBuilder.emit("allow-cidrs", @["10.0.0.0/8"], mandatory = true)
+    orgBuilder.emit("ports", [80, 443])
+    orgBuilder.emit("weights", [0.5, 1.5])
+    let orgHighMin = orgBuilder.finish()
+
     check CorePanel.apply(s, [tenantTight, orgHighMin]).isOk()
+    require s.notices.len == 1
     check:
       s.state.org.minWorkers == 6
       s.state.org.maxWorkers == 8
@@ -119,11 +141,10 @@ suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs
       s.state.org.weights == @[0.5, 1.5]
       s.source("min-workers") == "orgPolicy (policy-1)"
       # Gate notice emitted via unified `notices` channel (zero CLI `--` prose).
-      s.notices.len == 1
       s.notices[0].kind == KnobNoticeKind.nkGateIgnored
       s.notices[0].key == "tls-cert"
       s.notices[0].detail == "tls"
-      # Type-level `Secret[T]` redacts EVERYTHING: session, explain, member struct, AND field itself!
+      # Type-level `Secret[T]` redacts everything.
       "sk_live_core_secret" notin $s
       "sk_live_core_secret" notin s.explain()
       "sk_live_core_secret" notin $s.state.org
@@ -132,16 +153,42 @@ suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs
       "sk_live_core_secret" notin $tenantTight
       "sk_live_core_secret" notin $tenantTight.entries[1]
 
-    # Encapsulation: direct mutation of `s.state` fails at compile time; `updatePriv` edits priv safely.
-    check not compiles((s.state.org.minWorkers = 99))
-    s.updatePriv(
-      proc(st: var CoreState) {.raises: [].} =
-        st.org.privCap = 10
-        st.org.minWorkers = 99 # Ignored by `copyPrivFields`!
-    )
+    # Universal `session.apply`/`retract` works on raw `compilePanel` sessions too.
+    check s
+      .apply(
+        KnobOverlay(
+          rank: ClusterRank,
+          name: "tmp-cluster",
+          entries: @[knobEntry("max-workers", 7)],
+        )
+      )
+      .isOk()
+    check s.state.org.maxWorkers == 7
+    check s.retract(ClusterRank, "tmp-cluster").isOk()
+    check s.state.org.maxWorkers == 8
+
+    # Direct `s.state` mutation fails at CTFE; `updatePriv` validates atomically.
+    check:
+      compiles(s.state.org.minWorkers)
+      not compiles((s.state.org.minWorkers = 99))
+    check s
+      .updatePriv(
+        proc(st: var CoreState) {.raises: [].} =
+          st.org.privCap = 10
+          st.org.minWorkers = 99 # Ignored by `copyPrivFields`!
+      )
+      .isOk()
     check:
       s.state.org.privCap == 10
       s.state.org.minWorkers == 6
+    # Violating invariant inside `updatePriv` fails and rolls back `privCap`!
+    check s
+      .updatePriv(
+        proc(st: var CoreState) {.raises: [].} =
+          st.org.privCap = 4
+      )
+      .isErr()
+    check s.state.org.privCap == 10
     check CorePanel
       .apply(s, KnobOverlay(rank: OrgRank, entries: @[knobEntry("max-workers", 20)]))
       .isErr()
@@ -178,15 +225,19 @@ suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs
       s.state.org.allowCidrs.len == 0
       s.overlays.len == prevLen - 1
 
-    # Opening `tls` via `mtls ==> tls` replays deferred `tls-cert` and triggers `tls-cert --> tls-key`.
+    # Opening `tls` via `mtls ==> tls` replays `tls-cert` and triggers mutual `-->`.
     check CorePanel
-      .apply(s, KnobOverlay(rank: ClusterRank, entries: @[knobEntry("mtls", true)]))
+      .apply(
+        s,
+        KnobOverlay(rank: ClusterRank, name: "c1", entries: @[knobEntry("mtls", true)]),
+      )
       .isErr()
     check CorePanel
       .apply(
         s,
         KnobOverlay(
           rank: ClusterRank,
+          name: "c1",
           entries: @[knobEntry("mtls", true), knobEntry("tls-key", "/etc/tls/a.key")],
         ),
       )
@@ -196,3 +247,31 @@ suite "pure Layer 1 `import knobs/core` standalone without std/os or wire codecs
       s.state.org.tlsCert == "/etc/tls/a.pem"
       s.state.org.tlsKey == "/etc/tls/a.key"
       s.notices.len == 0
+
+    # Pure Layer 1 `panel` DSL supports `retractMany` atomically too.
+    var dslSess = initCoreDslPanelSession()
+    check dslSess
+      .apply(
+        [
+          KnobOverlay(
+            rank: CoreDslPanel.rank("fleet"),
+            name: "f1",
+            entries: @[knobEntry("min-cap", 6)],
+          ),
+          KnobOverlay(
+            rank: CoreDslPanel.rank("service"),
+            name: "s1",
+            entries: @[knobEntry("max-cap", 12)],
+          ),
+        ]
+      )
+      .isOk()
+    check dslSess
+      .retractMany(
+        [(CoreDslPanel.rank("fleet"), "f1"), (CoreDslPanel.rank("service"), "s1")]
+      )
+      .isOk()
+    check:
+      dslSess.state.b.minCap == 1
+      dslSess.state.b.maxCap == 8
+      dslSess.overlays.len == 0

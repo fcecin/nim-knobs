@@ -16,7 +16,7 @@ When an overlay supplies `tls-cert` while `tls` is `false`, `nim-knobs` does **n
 <!-- listing: code/ch05/gates_and_replay.nim -->
 ```nim
 # ch05/gates_and_replay.nim
-import knobs
+import knobs/core
 
 knobs TlsConf:
   tls     bool,   "Enable TLS."
@@ -29,6 +29,7 @@ panel TlsPanel(t: TlsConf):
   laws:
     tls ?> {tlsCert, tlsKey}
     tlsCert --> tlsKey
+    tlsKey --> tlsCert
 
 var session = initTlsPanelSession()
 
@@ -84,14 +85,14 @@ Listing a `seq` knob inside `prepend {allowCidrs}` switches it to **precedence-o
 
 A **`mandatory = true`** flag on an entry asserts that the **final resolved live state** must equal that entry's typed value (and that its gate chain must stay open):
 
-- **Scalar `mandatory`:** If a strictly *lower* rank disagrees with a higher rank's `mandatory` entry, the higher rank already wins cleanly (emitting a `KnobNotice` when the lower rank provided `overrideMsg`). If a *higher* rank or a later *same-rank* overlay tries to change a `mandatory` scalar to a different value, `apply` rejects the entire batch atomically with `mandatoryMsg`.
-- **`prepend` `mandatory`:** Because every overlay's items enter the final composed list, marking a `prepend` list `mandatory = true` rejects **any other overlay at any rank** that attempts to extend or alter that list.
+- **Scalar `mandatory`:** If a strictly *lower* rank disagrees with a higher rank's `mandatory` entry, the higher rank already wins cleanly and records an automatic `KnobNotice(kind: nkShadowed)`. If a *higher* rank or a later *same-rank* overlay tries to change a `mandatory` scalar to a different value, `apply` rejects the entire batch atomically with `mandatoryMsg`.
+- **`prepend` `mandatory`:** Because every overlay's items compose into the final list (with no silent deduplication), marking a `prepend` list `mandatory = true` asserts that the final resolved list equals that exact list—rejecting any extra items from higher, same, or lower ranks while allowing empty `@[]` no-op entries.
 - **Closed gate over `mandatory`:** Closing a gate (`tls = false`) while a gated child carries `mandatory = true` also fails atomically.
 
 <!-- listing: code/ch05/prepend_and_mandatory.nim -->
 ```nim
 # ch05/prepend_and_mandatory.nim
-import knobs
+import knobs/core
 
 knobs SecConf:
   tls        bool,        "Enable TLS."
@@ -116,8 +117,8 @@ let tenantOv = KnobOverlay(
   rank: SecPanel.rank("tenant"),
   name: "team-a",
   entries: @[
-    # Lower rank disagreeing on scalar `tls` is shadowed cleanly, not an error.
-    knobEntry("tls", false, overrideMsg = "forced on by orgPolicy"),
+    # Lower rank disagreeing on scalar `tls` is shadowed with an automatic notice.
+    knobEntry("tls", false),
     knobEntry("allow-cidrs", @["192.168.0.0/16"]),
   ],
 )
@@ -135,7 +136,7 @@ let cliDisableTls = KnobOverlay(
 )
 echo "higher-rank vs mandatory: ", session.apply(cliDisableTls).error()
 
-# On a `prepend` list, `mandatory = true` forbids any other overlay from extending it.
+# On a `prepend` list, `mandatory = true` asserts the exact final resolved list.
 var locked = initSecPanelSession()
 let lockedOrg = KnobOverlay(
   rank: SecPanel.rank("orgPolicy"),
@@ -158,11 +159,11 @@ Run it:
 ```
 tls:         true [orgPolicy (corp)]
 allow-cidrs: @["10.0.0.0/8", "192.168.0.0/16"]
-notices:     1 (forced on by orgPolicy)
+notices:     1 (overridden by orgPolicy (corp))
 higher-rank vs mandatory: corp policy requires TLS
 prepend mandatory err:    allow-cidrs list is frozen by orgPolicy
 ```
 
 ---
 
-[Contents](README.md) · Previous: [4. Graph Laws and Compile-Time Proofs](04-laws-and-proofs.md) · Next: [6. Surfaces, Defaults Sync, and Wire Overlays](06-surfaces-and-routers.md)
+[Contents](README.md) · Previous: [4. Graph Laws and Compile-Time Proofs](04-laws-and-proofs.md) · Next: [6. Surfaces, Defaults Sync, and Wire Overlays](06-surfaces-and-wire-overlays.md)

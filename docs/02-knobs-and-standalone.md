@@ -1,20 +1,15 @@
 # 2. Knobs Structs, Types, and Standalone CLIs
 
-A **`knobs` struct** is a cohesive Nim object holding one subsystem's typed settings. You can declare one with the `knobs` macro—or annotate an existing plain Nim object in place (Chapter 7). When a single binary only needs one CLI/env/TOML entry point, a standalone `knobs` declaration generates the struct, parser, `--help`, TOML loader, redacting `$`, and `check` invariants with zero `panel` boilerplate.
+A **`knobs` struct** is a pure Layer 1 Nim object holding one subsystem's typed settings. You can declare one with the `knobs` macro—or annotate an existing plain Nim object in place (Chapter 7). When a single binary only needs one CLI/env/TOML entry point, point a Layer 2 `surface` directly at your `knobs` struct to generate the loader, `--help`, and wire overlay parser with zero `panel` boilerplate.
 
 ## 2.1 A standalone server configuration
 
 <!-- listing: code/ch02/standalone_server.nim -->
 ```nim
 # ch02/standalone_server.nim
-import knobs, knobs/net
+import knobs, knobs/[net, scalars]
 
 knobs ServerConf:
-  prog "myserver"
-  version "1.0.0"
-  env "MYSERVER"
-  toml via = configFile
-
   configFile string,    "Flat TOML config file."
   host       IpAddress, "Bind address.", default = static parseIpAddress("127.0.0.1")
   port       Port,      "TCP port.",     abbr = "p", default = Port(8080)
@@ -26,11 +21,20 @@ knobs ServerConf:
   check minPeers >= 1: "min-peers must be >= 1"
   check minPeers <= maxPeers: "min-peers cannot exceed max-peers"
 
-let loaded = ServerConf.parse(
+surface ServerCli(ServerConf):
+  prog "myserver"
+  version "1.0.0"
+  speaks cli, env("MYSERVER"), toml(via = configFile)
+
+let loaded = loadServerCli(
   args = @["-p", "9000", "--min-peers=4", "--timeout=30s", "--token=sk_live_99"],
   readEnv = false,
 ).valueOr:
   quit(error)
+
+if loaded.kind != KnobLoadKind.klLoaded:
+  echo loaded.text
+  quit(0)
 
 let sess = loaded.session
 echo "host:      ", sess.state.host
@@ -42,11 +46,12 @@ echo "summary:   ", $sess.state
 
 Walk through every piece introduced in `standalone_server.nim`:
 
-- **`import knobs, knobs/net`**: `knobs` gives the `knobs` macro, built-in scalar parsers (`string`, `bool`, signed/unsigned integers, floats, enums, `Seconds`, `Opt[T]`, `seq[T]`), and wire adapters. Network types (`IpAddress`, `Port`) live in `knobs/net` so core libraries never import `std/net` transitively.
-- **Header directives (`prog`, `version`, `env`, `toml via = configFile`)**: tell the macro to compile a single-group surface at CTFE and emit `ServerConf.parse(...)`, `ServerConf.parseCliOverlays(...)`, `ServerConf.load()`, `ServerConf.help()`, `ServerConf.loadToml(path)`, and `ServerConf.parseToml(content)` — all running through Layer 1 `KnobSession` with `cli > env > toml > default` precedence.
-- **Field syntax**: `fieldName Type, "help text", [default = expr], [abbr = "x"], [alias = "..."], [hidden], [required]`. CamelCase field names (`minPeers`, `configFile`) automatically map to canonical kebab-case wire keys (`min-peers`, `config-file`) and uppercase snake-case env variables (`MYSERVER_MIN_PEERS`).
-- **`Seconds`**: parses human duration strings (`30s`) or raw integer seconds into `Seconds` (`distinct int64`, defined in `knobs/scalars` and re-exported by `knobs`).
-- **`Secret[T]` and `required`**: `required` rejects a load if no authority supplies a non-empty value; wrapping a field in `Secret[string]` (from `knobs/core`) masks its value as `<redacted>` in `$`, `explain()`, `diff()`, notices, and `--help` defaults, exposing the raw value only via `.reveal()`.
+- **`import knobs, knobs/[net, scalars]`**: `knobs` gives the `knobs` and `surface` macros, built-in scalar parsers (`string`, `bool`, signed/unsigned integers, floats, enums, `Opt[T]`, `seq[T]`), and wire adapters. Opt-in `Seconds` lives in `knobs/scalars` and network types (`IpAddress`, `Port`) live in `knobs/net` so core libraries never pull `std/net` transitively.
+- **`knobs ServerConf:`**: declares a pure data struct with fields, defaults, metadata (`abbr`, `alias`, `hidden`, `required`), and type-bound `check` invariants—with zero CLI or OS coupling.
+- **`surface ServerCli(ServerConf):`**: attaches a Layer 2 wire surface (`prog`, `version`, `speaks cli, env("MYSERVER"), toml(via = configFile)`) directly onto `ServerConf`, generating `loadServerCli(...)`, `parseServerCliOverlays(...)`, `helpServerCli()`, `initServerCli()`, and `metasServerCli()`—all running through Layer 1 `KnobSession` with `cli > env > toml > default` precedence. Library code never calls `quit()`, so your `main` decides how to handle `klHelp` / `klVersion` or errors.
+- **Field syntax**: `fieldName Type, "help text", [default = expr], [abbr = "x"], [alias = "..."], [hidden], [required]`. CamelCase field names (`minPeers`, `configFile`) automatically map to canonical kebab-case wire keys (`min-peers`, `config-file`) and uppercase snake-case env variables (`MYSERVER_MIN_PEERS`). Short options (`abbr`) are case-sensitive POSIX single characters, so `-p` and `-P` can coexist.
+- **`Seconds`**: parses human duration strings (`30s`) or raw integer seconds into `Seconds` (`distinct int64`, defined in `knobs/scalars`).
+- **`Secret[T]` and `required`**: `required` rejects a load if no authority supplies a non-empty value; wrapping a field in `Secret[string]` (from `knobs/core`) masks its value as `<redacted>` in `$`, `explain()`, `overlays()`, `deferredVal()`, `toToml()`, `toJson()`, notices, and `--help` defaults, exposing the raw value only via `.reveal()`.
 - **`check expr: "msg"`**: attaches a pure Nim invariant directly to the `ServerConf` type via `{.knobCheck.}`.
 
 Run the listing:
@@ -64,14 +69,14 @@ Notice `summary:` at the bottom: `token` rendered as `<redacted>` automatically 
 
 ## 2.2 Struct `check` invariants run at compile time on defaults
 
-Because `check` clauses bind directly to the struct type via `{.knobCheck.}`, they are not merely runtime assertions. When a `knobs` struct joins a `panel`, the compiler executes every struct and panel `check` against the compiled default state inside `static:`.
+Because `check` clauses bind directly to the struct type via `{.knobCheck.}`, they are not merely runtime assertions. When a `knobs` struct has no empty `required` fields (or joins a `panel`), the compiler executes every struct and panel `check` against the compiled default state inside `static:`. (When a `knobs` struct declares a `required` field whose default is empty, struct-level `check` runs once overlays supply the required value rather than failing on the empty zero struct.)
 
 Here is a `knobs` struct whose own defaults contradict its `check` rule (`minWorkers = 16`, `maxWorkers = 4`):
 
 <!-- listing: code/ch02/default_check_fails.nim -->
 ```nim
 # ch02/default_check_fails.nim
-import knobs
+import knobs/core
 
 knobs BrokenConf:
   minWorkers int, "Minimum workers.", default = 16
@@ -79,7 +84,7 @@ knobs BrokenConf:
   check minWorkers <= maxWorkers: "min-workers cannot exceed max-workers"
 
 panel BrokenPanel(b: BrokenConf):
-  precedence cli > default
+  precedence fleet > default
 
 discard initBrokenPanelSession()
 ```

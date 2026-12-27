@@ -4,13 +4,13 @@ import knobs
 
 knobs ControlsConf:
   configFile string, "Path to flat TOML config."
-  apiMode    bool,   "Enable API mode.", default = true
+  apiMode bool, "Enable API mode.", default = true
 
 knobs ServiceConf:
-  port     uint16, "Listen port.", default = 8080'u16
-  tls      bool,   "Enable TLS."
-  tlsCert  string, "TLS certificate path."
-  tlsKey   string, "TLS private key path."
+  port uint16, "Listen port.", default = 8080'u16
+  tls bool, "Enable TLS."
+  tlsCert string, "TLS certificate path."
+  tlsKey string, "TLS private key path."
   apiToken Secret[string], "API bearer token."
 
 panel ServicePanel(ctrl: ControlsConf, svc: ServiceConf):
@@ -19,39 +19,48 @@ panel ServicePanel(ctrl: ControlsConf, svc: ServiceConf):
   laws:
     tls ?> {tlsCert, tlsKey}
     tlsCert --> tlsKey
-    check svc.port == 0 or svc.port >= 1024: "port must be 0 or >= 1024"
+    tlsKey --> tlsCert
+    check svc.port == 0 or svc.port >= 1024:
+      "port must be 0 or >= 1024"
 
-  surface OperatorCli:
-    prog "myservice"
-    version "1.0.0"
-    speaks cli, env("MYSERVICE", "MYSERVICE_LEGACY"), toml(via = configFile)
-    admits ControlsConf, ServiceConf
-    defaults apiMode = false
+surface OperatorCli(ServicePanel):
+  prog "myservice"
+  version "1.0.0"
+  speaks cli, env("MYSERVICE", "MYSERVICE_LEGACY"), toml(via = configFile)
+  admits ControlsConf, ServiceConf
+  defaults apiMode = false
 
-  surface EmbeddedJson:
-    speaks json
-    admits apiMode, ServiceConf
-    forbids configFile: "$key is only for the command line"
-    requires apiToken: "api-token is required for embedded JSON"
-    defaults port = 0
+surface EmbeddedJson(ServicePanel):
+  speaks json
+  admits apiMode, ServiceConf
+  forbids configFile:
+    "$key is only for the command line"
+  requires apiToken:
+    "api-token is required for embedded JSON"
+  defaults port = 0
 
 proc main() =
   let cliLoaded = loadOperatorCli(
-    args = @["--port=9090", "--tls", "--tls-cert=/etc/cert.pem", "--tls-key=/etc/key.pem"],
+    args =
+      @["--port=9090", "--tls", "--tls-cert=/etc/cert.pem", "--tls-key=/etc/key.pem"],
     readEnv = false,
   ).valueOr:
     quit("CLI load failed: " & error)
+
+  if cliLoaded.kind != KnobLoadKind.klLoaded:
+    echo cliLoaded.text
+    return
 
   let cliSession = cliLoaded.session
   echo "CLI port:     ", cliSession.state.svc.port, " (", cliSession.source("port"), ")"
   echo "CLI api-mode: ", cliSession.state.ctrl.apiMode
   echo "CLI tls:      ", cliSession.state.svc.tls
 
-  let jsonLoaded = parseEmbeddedJson("""{"api-token": "tok_secret_99", "port": 0}""").valueOr:
+  let jsonSession = parseEmbeddedJson("""{"api-token": "tok_secret_99", "port": 0}""").valueOr:
     quit("JSON load failed: " & error)
-  let jsonSession = jsonLoaded.session
 
-  echo "JSON port:    ", jsonSession.state.svc.port, " (", jsonSession.source("port"), ")"
+  echo "JSON port:    ",
+    jsonSession.state.svc.port, " (", jsonSession.source("port"), ")"
   echo "JSON summary: ", $jsonSession.state.svc
 
 when isMainModule:

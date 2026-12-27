@@ -1,5 +1,5 @@
 # ch04/laws_live.nim
-import knobs
+import knobs/core
 
 knobs NetConf:
   tls       bool,   "Enable TLS."
@@ -16,6 +16,7 @@ panel NetPanel(net: NetConf):
     mtls ==> tls
     tls ?> {tlsCert, tlsKey}
     tlsCert --> tlsKey
+    tlsKey --> tlsCert
     ephemeral >< dataDir: "cannot combine ephemeral with data-dir"
 
 var session = initNetPanelSession()

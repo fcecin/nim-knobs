@@ -1,24 +1,22 @@
-## `nim-knobs` — Compile-time-proved hierarchical authority, law, and constraint panels.
+## Compile-time-proved authority and law panels with Layer 2 wire surfaces.
 
 {.push raises: [].}
 
-import knobs/[core, scalars]
-import knobs/internal/[panel, schema, surface, wire_cli]
+import knobs/core
+import knobs/internal/[surface, surface_dsl, wire_cli, wire_json, wire_toml]
 
 export core
-export
-  scalars.Seconds, scalars.MaxDurationSeconds, scalars.`==`, scalars.`<`, scalars.`<=`,
-  scalars.`$`, scalars.toKnobScalar, scalars.parseKnobScalar
 
 export
-  wire_cli.WireCodec, wire_cli.KnobLoadKind, wire_cli.CliWireOutput, wire_cli.krCli,
-  wire_cli.krEnv, wire_cli.krToml, wire_cli.krJson
+  wire_cli.KnobLoadKind, wire_cli.CliWireOutput, wire_cli.krCli, wire_cli.krEnv,
+  wire_cli.krToml, wire_cli.krJson
 
-export surface.SurfaceSpec, surface.CompiledSurface, surface.KnobLoad,
-  surface.compileSurface, surface.canonicalSurfaceMetas, surface.peekJsonBool, surface.`$`
+export surface.KnobLoad, surface.`$`
 
-export schema.knobs, schema.loadToml, schema.parseToml
+export surface_dsl.surface
 
-export panel.panel
+export wire_toml.loadToml, wire_toml.parseToml, wire_toml.toToml
+
+export wire_json.toJson
 
 {.pop.}

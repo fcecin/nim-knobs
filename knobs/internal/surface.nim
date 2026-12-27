@@ -1,34 +1,44 @@
 ## Layer 2 surface compiler, `KnobLoad[T]` case object, and wire-to-overlay drivers.
-## Every surface and standalone load compiles into named `KnobOverlay`s and runs
-## through the single Layer 1 `resolver.initSession` / `resolver.apply` engine.
+## Every surface compiles into named `KnobOverlay`s and runs through Layer 1 `resolver`.
 
 {.push raises: [].}
 
-import std/[sets, strutils, tables], results
-import ./[gates, parsers, prover, reflect, resolver, types, wire_cli, wire_json]
+import std/[sets, strutils, tables]
+
+import results
+
+import ./[gates, prover, reflect, resolver, types, wire_cli, wire_json]
 
 type
+  KnobKeyMsgRule* = object
+    key*, msg*: string
+
   SurfaceSpec* = object
     name*, prog*, version*, tomlVia*: string
-    speaks*, envPrefixes*, admits*: seq[string]
+    speaks*, envPrefixes*, admits*, hiddens*: seq[string]
+    removed*: seq[KnobKeyMsgRule]
     requires*: seq[KnobKeyMsgRule]
     forbids*: seq[KnobKeyMsgRule]
     defaults*: seq[tuple[key, val: string]]
     descriptions*: seq[KnobKeyMsgRule]
     renames*: seq[tuple[key, wireName: string]]
+    ignoreUnknownToml*: bool
 
   CompiledSurface* = object
     name*, prog*, version*, tomlVia*: string
     speaks*: set[WireCodec]
     envPrefixes*: seq[string]
     metas*: seq[KnobMeta]
-    requiredKeys*, forbiddenKeys*: seq[string]
+      ## Canonical names; use `wireMetas` for renamed wire projection.
+    removed*: seq[KnobKeyMsgRule]
+    forbiddenKeys*: seq[string]
     requiredMsgs*, forbiddenMsgs*: Table[string, string]
     defaults*: seq[tuple[key, val: string]]
     wireToCanonical*, canonicalToWire*: Table[string, string]
+    ignoreUnknownToml*: bool
 
   KnobLoad*[T] = object
-    ## Type-safe Layer 2 load result: `klLoaded` carries a validated `KnobSession[T]`.
+    ## Layer 2 CLI load result where `klLoaded` holds a validated `KnobSession[T]`.
     case kind*: KnobLoadKind
     of KnobLoadKind.klLoaded:
       session*: KnobSession[T]
@@ -38,19 +48,44 @@ type
 func `$`*[T](loaded: KnobLoad[T]): string =
   case loaded.kind
   of KnobLoadKind.klHelp:
-    "KnobLoad(kind: klHelp)"
+    return "KnobLoad(kind: klHelp)"
   of KnobLoadKind.klVersion:
-    "KnobLoad(kind: klVersion, text: " & loaded.text & ")"
+    return "KnobLoad(kind: klVersion, text: " & loaded.text & ")"
   of KnobLoadKind.klLoaded:
-    "KnobLoad(kind: klLoaded, state: " & formatKnobs(loaded.session.state) & ")"
+    return "KnobLoad(kind: klLoaded, state: " & formatSessionState(loaded.session) & ")"
 
-func parseWireCodec(s: string): WireCodec =
+func wireMetas*(surf: CompiledSurface): seq[KnobMeta] =
+  ## Projects `surf.metas` to wire names for CLI, env, TOML, JSON, and `--help`.
+  if surf.canonicalToWire.len == 0:
+    return surf.metas
+  var projected = newSeqOfCap[KnobMeta](surf.metas.len)
+  for m in surf.metas:
+    var wm = m
+    if surf.canonicalToWire.hasKey(wm.name):
+      wm.name = surf.canonicalToWire.getOrDefault(wm.name)
+    if wm.parent.len > 0 and surf.canonicalToWire.hasKey(wm.parent):
+      wm.parent = surf.canonicalToWire.getOrDefault(wm.parent)
+    for i in 0 ..< wm.implies.len:
+      if surf.canonicalToWire.hasKey(wm.implies[i]):
+        wm.implies[i] = surf.canonicalToWire.getOrDefault(wm.implies[i])
+    for i in 0 ..< wm.requires.len:
+      if surf.canonicalToWire.hasKey(wm.requires[i]):
+        wm.requires[i] = surf.canonicalToWire.getOrDefault(wm.requires[i])
+    for i in 0 ..< wm.conflicts.len:
+      if surf.canonicalToWire.hasKey(wm.conflicts[i]):
+        wm.conflicts[i] = surf.canonicalToWire.getOrDefault(wm.conflicts[i])
+    projected.add(wm)
+  return projected
+
+func parseWireCodec(s: string): WireCodec {.compileTime.} =
   for v in WireCodec:
     if $v == s:
       return v
   raiseAssert("unknown wire codec: '" & s & "'")
 
-func assertCliNamesAvailable(metas: openArray[KnobMeta], label: string) =
+func assertCliNamesAvailable(
+    metas: openArray[KnobMeta], label: string
+) {.compileTime.} =
   for m in metas:
     doAssert m.name notin ["help", "version"],
       label & " uses CLI-reserved knob name: '" & m.name & "'"
@@ -58,15 +93,18 @@ func assertCliNamesAvailable(metas: openArray[KnobMeta], label: string) =
       doAssert m.alias.toLowerAscii() notin ["help", "version"],
         label & " uses CLI-reserved alias '" & m.alias & "' on '" & m.name & "'"
     if m.abbr.len > 0:
-      doAssert m.abbr.toLowerAscii() notin ["h", "v", "help", "version"],
+      doAssert m.abbr.toLowerAscii() notin ["h", "v"],
         label & " uses CLI-reserved short option '-" & m.abbr & "' on '" & m.name & "'"
 
 func validateSurfaceCodecs(
     panel: CompiledPanel, sSpec: SurfaceSpec
-): set[WireCodec] =
+): set[WireCodec] {.compileTime.} =
+  var codecs: set[WireCodec]
   for cName in sSpec.speaks:
     let codec = parseWireCodec(cName)
-    result.incl(codec)
+    doAssert codec notin codecs,
+      "surface '" & sSpec.name & "' lists duplicate wire codec: '" & cName & "'"
+    codecs.incl(codec)
     let needed =
       case codec
       of WireCodec.wcCli: krCli
@@ -76,8 +114,9 @@ func validateSurfaceCodecs(
     doAssert needed in panel.precedence,
       "surface '" & sSpec.name & "' speaks " & cName & " but panel precedence omits " &
         cName
-  doAssert result.len > 0, "surface '" & sSpec.name & "' must declare at least one codec"
-  if WireCodec.wcEnv in result:
+  doAssert codecs.len > 0,
+    "surface '" & sSpec.name & "' must declare at least one codec"
+  if WireCodec.wcEnv in codecs:
     doAssert sSpec.envPrefixes.len > 0,
       "surface '" & sSpec.name & "' speaks env without any prefix"
     for ep in sSpec.envPrefixes:
@@ -86,17 +125,58 @@ func validateSurfaceCodecs(
   if sSpec.prog.len > 0:
     doAssert sSpec.prog.strip().len > 0,
       "surface '" & sSpec.name & "' prog must not be whitespace-only"
+  return codecs
+
+func validateSurfaceRemovedKeys(
+    removed: openArray[KnobKeyMsgRule], allMetas: openArray[KnobMeta], surfName: string
+): HashSet[string] {.compileTime.} =
+  var liveKeys = initHashSet[string]()
+  for m in allMetas:
+    let lowName = m.name.toLowerAscii()
+    liveKeys.incl(lowName)
+    liveKeys.incl(lowName.replace("-", ""))
+    if m.alias.len > 0:
+      liveKeys.incl(m.alias.toLowerAscii())
+      let normA = normalizeAliasKebab(m.alias)
+      liveKeys.incl(normA)
+      liveKeys.incl(normA.replace("-", ""))
+    if m.abbr.len > 0:
+      liveKeys.incl(m.abbr.toLowerAscii())
+  var seenRemoved = initHashSet[string]()
+  var removedCollision = initHashSet[string]()
+  for rem in removed:
+    doAssert rem.key.strip().len > 0,
+      "surface '" & surfName & "' removed key must not be empty"
+    doAssert rem.msg.strip().len > 0,
+      "surface '" & surfName & "' removed message for '" & rem.key &
+        "' must not be empty"
+    let low = rem.key.toLowerAscii()
+    let kebab = normalizeAliasKebab(rem.key)
+    for variant in [low, low.replace("_", "-"), kebab, kebab.replace("-", "")]:
+      doAssert variant notin liveKeys,
+        "surface '" & surfName & "' removed key collides with live knob: '" & rem.key &
+          "'"
+    let dashless = kebab.replace("-", "")
+    doAssert kebab notin seenRemoved and dashless notin seenRemoved,
+      "surface '" & surfName & "' duplicate removed key: '" & rem.key & "'"
+    seenRemoved.incl(kebab)
+    seenRemoved.incl(dashless)
+    removedCollision.incl(low)
+    removedCollision.incl(kebab)
+    removedCollision.incl(dashless)
+  return removedCollision
 
 func proveSurfaceConflicts(
     panel: CompiledPanel,
     surfName: string,
+    codecs: set[WireCodec],
     idx: PanelNameIndex,
     enriched: Table[string, KnobMeta],
     admittedOrder: openArray[string],
     admittedSet: HashSet[string],
     requiredKeys: openArray[string],
     defaultsMap: Table[string, string],
-) =
+) {.compileTime.} =
   if panel.conflicts.len == 0:
     return
   var impliesMap, requiresMap: Table[string, seq[string]]
@@ -105,6 +185,7 @@ func proveSurfaceConflicts(
   for r in panel.requires:
     requiresMap.mgetOrPut(r.src, @[]).add(r.dst)
   let gateParentMap = panelGateParentMap(panel)
+  let cliOnly = codecs == {WireCodec.wcCli}
 
   var reqSeeds: seq[string]
   var surfReqByGate = initTable[string, seq[string]]()
@@ -118,8 +199,12 @@ func proveSurfaceConflicts(
       surfReqByGate.mgetOrPut(m.parent, @[]).add(k)
   for k in idx.allNames:
     let m = enriched.getOrDefault(k)
+    let cliSeqIrrevocable =
+      cliOnly and m.isRepeatable and m.seqElemIrrevocable and
+      (m.defaultActive or (m.defaultValue.len > 0 and m.defaultValue != "[]"))
     let forcedDefault =
-      m.defaultIrrevocable or (m.optIrrevocable and defaultsMap.hasKey(k)) or (
+      m.defaultIrrevocable or (m.defaultSetIrrevocable and defaultsMap.hasKey(k)) or
+      cliSeqIrrevocable or (
         k notin admittedSet and (
           m.defaultActive or (m.isBool and m.defaultValue.toLowerAscii() == "true") or
           (m.isRepeatable and m.defaultValue.len > 0 and m.defaultValue != "[]") or
@@ -134,9 +219,8 @@ func proveSurfaceConflicts(
     elif k notin surfReqByGate.getOrDefault(m.parent):
       surfReqByGate.mgetOrPut(m.parent, @[]).add(k)
   if reqSeeds.len > 0:
-    let forced = forcedClosure(
-      reqSeeds, impliesMap, requiresMap, gateParentMap, surfReqByGate
-    )
+    let forced =
+      forcedClosure(reqSeeds, impliesMap, requiresMap, gateParentMap, surfReqByGate)
     for c in panel.conflicts:
       doAssert not (c.a in forced and c.b in forced),
         "unsatisfiable surface '" & surfName &
@@ -151,19 +235,19 @@ func proveSurfaceConflicts(
           "' forces mutually exclusive '" & c.a & "' and '" & c.b & "'"
 
 func compileSurface*(
-    panel: CompiledPanel,
-    sSpec: SurfaceSpec,
-    groups: openArray[(string, string, seq[KnobMeta])],
-): CompiledSurface =
+    panel: CompiledPanel, sSpec: SurfaceSpec
+): CompiledSurface {.compileTime.} =
   ## Compiles and proves a Layer 2 `SurfaceSpec` against a compiled Layer 1 panel at CTFE.
-  let idx = collectGroups(groups)
+  let idx = collectGroups(panel.groups)
   var enriched = initTable[string, KnobMeta]()
   for em in enrichPanelMetas(panel, idx.allMetas):
     enriched[em.name] = em
   let codecs = validateSurfaceCodecs(panel, sSpec)
+  let removedCollision =
+    validateSurfaceRemovedKeys(sSpec.removed, idx.allMetas, sSpec.name)
 
   var admittedOrder, forbiddenKeys, requiredKeys: seq[string]
-  var admittedSet, forbiddenSet = initHashSet[string]()
+  var admittedSet, forbiddenSet, hiddenSet = initHashSet[string]()
   var forbiddenMsgs, requiredMsgs = initTable[string, string]()
 
   for target in sSpec.admits:
@@ -171,6 +255,15 @@ func compileSurface*(
       if k notin admittedSet:
         admittedSet.incl(k)
         admittedOrder.add(k)
+  doAssert admittedOrder.len > 0,
+    "surface '" & sSpec.name & "' must admit at least one knob"
+
+  for h in sSpec.hiddens:
+    for k in expandTarget(h, idx):
+      doAssert k in admittedSet,
+        "surface '" & sSpec.name & "' hides non-admitted '" & k & "'"
+      hiddenSet.incl(k)
+
   for rule in sSpec.forbids:
     for k in expandTarget(rule.key, idx):
       doAssert k notin admittedSet,
@@ -230,7 +323,8 @@ func compileSurface*(
       requiredKeys.add(k)
 
   proveSurfaceConflicts(
-    panel, sSpec.name, idx, enriched, admittedOrder, admittedSet, requiredKeys, defaultsMap
+    panel, sSpec.name, codecs, idx, enriched, admittedOrder, admittedSet, requiredKeys,
+    defaultsMap,
   )
 
   for k in idx.allNames:
@@ -240,7 +334,8 @@ func compileSurface*(
     let gateReachable = m.parent.len == 0 or m.parent in reachableGates
     if not gateReachable:
       continue
-    let defActive = m.defaultActive or (m.isBool and m.defaultValue.toLowerAscii() == "true")
+    let defActive =
+      m.defaultActive or (m.isBool and m.defaultValue.toLowerAscii() == "true")
     if m.implies.len > 0 and m.isBool and defActive:
       doAssert false,
         "surface '" & sSpec.name & "' can activate default-true implies source '" & k &
@@ -254,9 +349,12 @@ func compileSurface*(
         var hops = 0
         while targetAlwaysOn and anc.len > 0 and hops <= enriched.len:
           let am = enriched.getOrDefault(anc)
-          if not (
-            am.defaultActive or (am.isBool and am.defaultValue.toLowerAscii() == "true")
-          ):
+          # An admitted gate ancestor can be turned off at runtime.
+          if anc in admittedSet or
+              not (
+                am.defaultActive or
+                (am.isBool and am.defaultValue.toLowerAscii() == "true")
+              ):
             targetAlwaysOn = false
             break
           anc = am.parent
@@ -267,21 +365,22 @@ func compileSurface*(
               k & "' without admitting target '" & reqTarget & "'"
 
   var resolvedTomlVia = ""
-  if sSpec.tomlVia.len > 0:
-    let expanded = expandTarget(sSpec.tomlVia, idx)
-    doAssert expanded.len == 1, "surface toml via must name one knob"
-    resolvedTomlVia = expanded[0]
-  let effectiveTomlVia = if resolvedTomlVia.len > 0: resolvedTomlVia else: "config-file"
   if WireCodec.wcToml in codecs:
-    doAssert effectiveTomlVia in admittedSet,
-      "surface '" & sSpec.name & "' speaks toml but '" & effectiveTomlVia &
+    if sSpec.tomlVia.len > 0:
+      let expanded = expandTarget(sSpec.tomlVia, idx)
+      doAssert expanded.len == 1, "surface toml via must name one knob"
+      resolvedTomlVia = expanded[0]
+    else:
+      resolvedTomlVia = "config-file"
+    doAssert resolvedTomlVia in admittedSet,
+      "surface '" & sSpec.name & "' speaks toml but '" & resolvedTomlVia &
         "' is not admitted"
-    let tm = enriched.getOrDefault(effectiveTomlVia)
+    let tm = enriched.getOrDefault(resolvedTomlVia)
     doAssert tm.parent.len == 0,
-      "surface '" & sSpec.name & "' toml via '" & effectiveTomlVia &
+      "surface '" & sSpec.name & "' toml via '" & resolvedTomlVia &
         "' cannot be inside a gated group"
     doAssert tm.typeName in ["string", "Opt[string]"],
-      "surface '" & sSpec.name & "' toml via '" & effectiveTomlVia &
+      "surface '" & sSpec.name & "' toml via '" & resolvedTomlVia &
         "' must be a string or Opt[string] knob"
 
   var descMap = initTable[string, string]()
@@ -295,13 +394,6 @@ func compileSurface*(
     doAssert not descMap.hasKey(k),
       "surface '" & sSpec.name & "' sets duplicate description on '" & k & "'"
     descMap[k] = rule.msg
-
-  var removedCollision = initHashSet[string]()
-  for rem in panel.removed:
-    let kebab = normalizeAliasKebab(rem.key)
-    removedCollision.incl(rem.key.toLowerAscii())
-    removedCollision.incl(kebab)
-    removedCollision.incl(kebab.replace("-", ""))
 
   var forbiddenCollision = initHashSet[string]()
   for fk in forbiddenKeys:
@@ -339,11 +431,16 @@ func compileSurface*(
         "' collides with a forbidden knob"
     canonicalToWire[k] = w
     wireToCanonical[w] = k
+  for w in wireToCanonical.keys():
+    doAssert not idx.byName.hasKey(w) or canonicalToWire.hasKey(w),
+      "surface '" & sSpec.name & "' rename target '" & w & "' collides with panel knob '" &
+        w & "'"
 
   var sMetas = newSeqOfCap[KnobMeta](admittedOrder.len)
   var sCanonIds = newSeqOfCap[string](admittedOrder.len)
   for k in admittedOrder:
     var em = enriched.getOrDefault(k)
+    em.hidden = em.hidden or (k in hiddenSet)
     if k in requiredKeys:
       em.required = true
     if em.required and canonicalToWire.hasKey(k) and not requiredMsgs.hasKey(k):
@@ -354,7 +451,7 @@ func compileSurface*(
     if defaultsMap.hasKey(k):
       let dv = defaultsMap.getOrDefault(k)
       em.defaultValue =
-        if "Secret[" in em.typeName:
+        if em.isSecret or "Secret[" in em.typeName:
           if dv.len > 0: "<redacted>" else: ""
         else:
           dv
@@ -375,29 +472,41 @@ func compileSurface*(
       if target in admittedSet:
         liveConflicts.add(target)
     em.conflicts = liveConflicts
-    if canonicalToWire.len > 0:
-      if canonicalToWire.hasKey(em.name):
-        em.name = canonicalToWire.getOrDefault(em.name)
-      if em.parent.len > 0 and canonicalToWire.hasKey(em.parent):
-        em.parent = canonicalToWire.getOrDefault(em.parent)
-      for i in 0 ..< em.implies.len:
-        if canonicalToWire.hasKey(em.implies[i]):
-          em.implies[i] = canonicalToWire.getOrDefault(em.implies[i])
-      for i in 0 ..< em.requires.len:
-        if canonicalToWire.hasKey(em.requires[i]):
-          em.requires[i] = canonicalToWire.getOrDefault(em.requires[i])
-      for i in 0 ..< em.conflicts.len:
-        if canonicalToWire.hasKey(em.conflicts[i]):
-          em.conflicts[i] = canonicalToWire.getOrDefault(em.conflicts[i])
     sMetas.add(em)
     sCanonIds.add("admitted:" & k)
-  assertSchemaUnique(sMetas)
+
+  let compiled = CompiledSurface(
+    name: sSpec.name,
+    prog: (if sSpec.prog.len > 0: sSpec.prog
+    else: sSpec.name.toLowerAscii()),
+    version: sSpec.version,
+    tomlVia: (
+      if resolvedTomlVia.len > 0:
+        canonicalToWire.getOrDefault(resolvedTomlVia, resolvedTomlVia)
+      else:
+        ""
+    ),
+    speaks: codecs,
+    envPrefixes: sSpec.envPrefixes,
+    metas: sMetas,
+    removed: sSpec.removed,
+    forbiddenKeys: forbiddenKeys,
+    requiredMsgs: requiredMsgs,
+    forbiddenMsgs: forbiddenMsgs,
+    defaults: resolvedDefaults,
+    wireToCanonical: wireToCanonical,
+    canonicalToWire: canonicalToWire,
+    ignoreUnknownToml: sSpec.ignoreUnknownToml,
+  )
+
+  let wMetas = wireMetas(compiled)
+  assertSchemaUnique(wMetas)
   if WireCodec.wcEnv in codecs:
     var seenEnv = initTable[string, tuple[ownerId, label: string]]()
     var envEntries = newSeqOfCap[tuple[ownerId: string, meta: KnobMeta]](
-      sMetas.len + forbiddenKeys.len
+      wMetas.len + forbiddenKeys.len
     )
-    for i, m in sMetas:
+    for i, m in wMetas:
       envEntries.add((sCanonIds[i], m))
     for fk in forbiddenKeys:
       if enriched.hasKey(fk):
@@ -406,23 +515,23 @@ func compileSurface*(
       let m = item.meta
       let mainEnv = m.name.toUpperAscii().replace("-", "_")
       doAssert not seenEnv.hasKey(mainEnv) or
-          seenEnv.getOrDefault(mainEnv).ownerId == item.ownerId,
+        seenEnv.getOrDefault(mainEnv).ownerId == item.ownerId,
         "surface '" & sSpec.name & "' has colliding env key '" & mainEnv & "' for '" &
           m.name & "' and '" & seenEnv.getOrDefault(mainEnv).label & "'"
       seenEnv[mainEnv] = (item.ownerId, m.name)
       if m.alias.len > 0:
         let aliasEnv = normalizeAliasKebab(m.alias).toUpperAscii().replace("-", "_")
         doAssert not seenEnv.hasKey(aliasEnv) or
-            seenEnv.getOrDefault(aliasEnv).ownerId == item.ownerId,
-          "surface '" & sSpec.name & "' has colliding env key '" & aliasEnv &
-            "' for '" & m.name & "' and '" & seenEnv.getOrDefault(aliasEnv).label & "'"
+          seenEnv.getOrDefault(aliasEnv).ownerId == item.ownerId,
+          "surface '" & sSpec.name & "' has colliding env key '" & aliasEnv & "' for '" &
+            m.name & "' and '" & seenEnv.getOrDefault(aliasEnv).label & "'"
         seenEnv[aliasEnv] = (item.ownerId, m.name)
   if WireCodec.wcJson in codecs:
     var seenJson = initTable[string, tuple[ownerId, label: string]]()
     var jsonEntries = newSeqOfCap[tuple[ownerId: string, meta: KnobMeta]](
-      sMetas.len + forbiddenKeys.len
+      wMetas.len + forbiddenKeys.len
     )
-    for i, m in sMetas:
+    for i, m in wMetas:
       jsonEntries.add((sCanonIds[i], m))
     for fk in forbiddenKeys:
       if enriched.hasKey(fk):
@@ -437,75 +546,21 @@ func compileSurface*(
         if jk.len == 0:
           continue
         doAssert not seenJson.hasKey(jk) or
-            seenJson.getOrDefault(jk).ownerId == item.ownerId,
+          seenJson.getOrDefault(jk).ownerId == item.ownerId,
           "surface '" & sSpec.name & "' has colliding JSON key '" & jk & "' for '" &
             m.name & "' and '" & seenJson.getOrDefault(jk).label & "'"
         seenJson[jk] = (item.ownerId, m.name)
   if WireCodec.wcCli in codecs:
-    assertCliNamesAvailable(sMetas, "surface '" & sSpec.name & "'")
-  let wireTomlVia = canonicalToWire.getOrDefault(effectiveTomlVia, effectiveTomlVia)
-  return CompiledSurface(
-    name: sSpec.name,
-    prog: (if sSpec.prog.len > 0: sSpec.prog else: sSpec.name.toLowerAscii()),
-    version: sSpec.version,
-    tomlVia: wireTomlVia,
-    speaks: codecs,
-    envPrefixes: sSpec.envPrefixes,
-    metas: sMetas,
-    requiredKeys: requiredKeys,
-    forbiddenKeys: forbiddenKeys,
-    requiredMsgs: requiredMsgs,
-    forbiddenMsgs: forbiddenMsgs,
-    defaults: resolvedDefaults,
-    wireToCanonical: wireToCanonical,
-    canonicalToWire: canonicalToWire,
-  )
+    assertCliNamesAvailable(wMetas, "surface '" & sSpec.name & "'")
+  return compiled
 
 # --- Surface defaults & unified rejection table -------------------------------
 
-func canonicalSurfaceMetas*(surf: CompiledSurface): seq[KnobMeta] =
-  if surf.wireToCanonical.len == 0:
-    return surf.metas
-  result = newSeqOfCap[KnobMeta](surf.metas.len)
-  for m in surf.metas:
-    var cm = m
-    cm.name = surf.wireToCanonical.getOrDefault(cm.name, cm.name)
-    if cm.parent.len > 0:
-      cm.parent = surf.wireToCanonical.getOrDefault(cm.parent, cm.parent)
-    for i in 0 ..< cm.implies.len:
-      cm.implies[i] = surf.wireToCanonical.getOrDefault(cm.implies[i], cm.implies[i])
-    for i in 0 ..< cm.requires.len:
-      cm.requires[i] = surf.wireToCanonical.getOrDefault(cm.requires[i], cm.requires[i])
-    for i in 0 ..< cm.conflicts.len:
-      cm.conflicts[i] =
-        surf.wireToCanonical.getOrDefault(cm.conflicts[i], cm.conflicts[i])
-    result.add(cm)
-
-proc applySurfaceBaseDefaults*[T](
-    panel: CompiledPanel, initVal: T, surf: CompiledSurface
-): Result[tuple[state: T, deferredDefaults: seq[tuple[key, val: string]]], string] =
-  ## Applies explicit surface defaults in gate-depth order without running `implies`,
-  ## returning defaults inside disabled `knobOptGroup`s to replay once opened.
-  var state = initVal
-  var deferredDefaults: seq[tuple[key, val: string]]
-  let canonMetas = canonicalSurfaceMetas(surf)
-  let parentOf = panelGateParentMap(panel, canonMetas)
-  var maxDepth = 0
-  for (k, _) in surf.defaults:
-    maxDepth = max(maxDepth, knobGateDepth(parentOf, k))
-  for d in 0 .. maxDepth:
-    for (k, v) in surf.defaults:
-      if knobGateDepth(parentOf, k) != d:
-        continue
-      let val = knobVal(knobRaw(v))
-      if not isDisabledOptGroupChild(state, k):
-        if not ?state.applySchemaKnob(k, val, displayKey = k):
-          return err("unknown default knob '" & k & "' on surface '" & surf.name & "'")
-      else:
-        if not ?validateKnobVal(state, k, val, displayKey = k):
-          return err("unknown default knob '" & k & "' on surface '" & surf.name & "'")
-        deferredDefaults.add((k, v))
-  return ok((state, deferredDefaults))
+func surfaceDefaultEntries*(surf: CompiledSurface): seq[OverlayEntry] =
+  var entries = newSeqOfCap[OverlayEntry](surf.defaults.len)
+  for (k, v) in surf.defaults:
+    entries.add(OverlayEntry(key: k, val: knobVal(knobRaw(v))))
+  return entries
 
 proc initSurfaceState*[T](
     panel: CompiledPanel,
@@ -514,43 +569,28 @@ proc initSurfaceState*[T](
     invariant: KnobInvariant[T] = nil,
 ): Result[T, string] =
   ## Computes and proves stabilized surface defaults via Layer 1 `initSurfaceSession`.
-  let base = ?applySurfaceBaseDefaults(panel, initVal, surf)
-  let canonMetas = canonicalSurfaceMetas(surf)
+  let surfDefs = surfaceDefaultEntries(surf)
   var sess = ?initSurfaceSession(
     panel,
-    base.state,
-    metas = canonMetas,
+    initVal,
+    metas = surf.metas,
     invariant = invariant,
-    validate = false,
-    baseDefaults = base.deferredDefaults,
+    validate = true,
+    surfaceDefaults = surfDefs,
     baseRequiredMsgs = surf.requiredMsgs,
     baseForbiddenKeys = surf.forbiddenKeys,
-    schemaBaseState = initVal,
-    hasSchemaBase = true,
+    canonicalToWire = surf.canonicalToWire,
   )
-  let parentOf = panelGateParentMap(panel, canonMetas)
-  for (dk, _) in base.deferredDefaults:
-    if isDisabledOptGroupChild(sess.state, dk) or
-        not isGateChainOn(sess.state, parentOf, dk):
+  let parentOf = panelGateParentMap(panel, surf.metas)
+  for (dk, _) in surf.defaults:
+    if isDisabledOptGroupChild(sess.state, dk):
       return err(
-        "surface default on '" & dk &
-          "' cannot be applied while its knobOptGroup '" & parentOf.getOrDefault(dk) &
-          "' is disabled"
+        "surface default on '" & dk & "' cannot be applied while its gate '" &
+          parentOf.getOrDefault(dk) & "' is disabled"
       )
-  ?panel.apply(
-    sess, newSeq[KnobOverlay](), invariant = invariant, validate = true, checkRequired = false
-  )
   for (k, v) in surf.defaults:
     let probe = ?probeLiveKnobVal(
-      sess.state,
-      base.state,
-      initVal,
-      true,
-      k,
-      knobVal(knobRaw(v)),
-      false,
-      KnobVal(),
-      displayKey = k,
+      sess.state, initVal, k, knobVal(knobRaw(v)), false, KnobVal(), displayKey = k
     )
     if probe.found and probe.differs:
       return err(
@@ -560,32 +600,34 @@ proc initSurfaceState*[T](
   return ok(sess.state)
 
 proc syncSurfaceDefaults*[T](
-    panel: CompiledPanel,
+    panel: static CompiledPanel,
     initVal: T,
     rawSurf: CompiledSurface,
     versionStr = "",
     invariant: KnobInvariant[T] = nil,
-): CompiledSurface =
+): CompiledSurface {.compileTime.} =
   ## Proves surface defaults via Layer 1 at CTFE and syncs displayed default strings.
+  assertPanelMatchesState[T](panel)
   let st = initSurfaceState(panel, initVal, rawSurf, invariant = invariant).valueOr:
     raiseAssert(error)
   var synced = rawSurf
   if versionStr.len > 0 and synced.version.len == 0:
     synced.version = versionStr
   for i in 0 ..< synced.metas.len:
-    let canon = synced.wireToCanonical.getOrDefault(synced.metas[i].name, synced.metas[i].name)
-    let actual = readKnobStr(st, canon)
-    if actual.isSome():
-      synced.metas[i].defaultValue = actual.get()
+    let actual = readKnobStr(st, synced.metas[i].name)
+    doAssert actual.isSome(),
+      "surface '" & synced.name & "' knob '" & synced.metas[i].name &
+        "' does not exist on state " & $T
+    synced.metas[i].defaultValue = actual.get()
   return synced
 
 func buildRejectedFlags*(
-    panel: CompiledPanel, surf: CompiledSurface, allMetas: openArray[KnobMeta]
+    surf: CompiledSurface, allMetas: openArray[KnobMeta]
 ): tuple[flags: Table[string, string], abbrs: Table[string, string]] =
-  ## Unified rejection table for both `removed` and `forbids` across all codecs.
+  ## Unified rejection table for both `removed` and `forbids` across CLI/env/TOML.
   var rejected = initTable[string, string]()
   var rejectedAbbrs = initTable[string, string]()
-  for rem in panel.removed:
+  for rem in surf.removed:
     let low = rem.key.toLowerAscii()
     let kebab = normalizeAliasKebab(rem.key)
     rejected[low] = rem.msg
@@ -597,8 +639,10 @@ func buildRejectedFlags*(
       continue
     let custom = surf.forbiddenMsgs.getOrDefault(m.name)
     let msg =
-      if custom.len > 0: custom
-      else: "option not allowed on " & surf.name & ": '$key'"
+      if custom.len > 0:
+        custom
+      else:
+        "option not allowed on " & surf.name & ": '$key'"
     rejected[m.name.toLowerAscii()] = msg
     rejected[m.name.toLowerAscii().replace("-", "")] = msg
     if m.alias.len > 0:
@@ -611,52 +655,56 @@ func buildRejectedFlags*(
   return (rejected, rejectedAbbrs)
 
 func buildJsonRejected(
-    panel: CompiledPanel, surf: CompiledSurface, allMetas: openArray[KnobMeta]
+    surf: CompiledSurface, allMetas: openArray[KnobMeta]
 ): Table[string, tuple[canonical, msg: string, isRemoved: bool]] =
-  result = initTable[string, tuple[canonical, msg: string, isRemoved: bool]]()
-  for rem in panel.removed:
+  var rejected = initTable[string, tuple[canonical, msg: string, isRemoved: bool]]()
+  for rem in surf.removed:
     let low = rem.key.toLowerAscii()
     let kebab = normalizeAliasKebab(rem.key)
     let rec = (kebab, rem.msg, true)
-    result[low] = rec
-    result[low.replace("_", "-")] = rec
-    result[kebab] = rec
-    result[kebab.replace("-", "")] = rec
+    rejected[low] = rec
+    rejected[low.replace("_", "-")] = rec
+    rejected[kebab] = rec
+    rejected[kebab.replace("-", "")] = rec
   for m in allMetas:
     if m.name notin surf.forbiddenKeys:
       continue
     let custom = surf.forbiddenMsgs.getOrDefault(m.name)
     let msg =
-      if custom.len > 0: custom
-      else: "option not allowed on " & surf.name & ": '$key'"
+      if custom.len > 0:
+        custom
+      else:
+        "option not allowed on " & surf.name & ": '$key'"
     let rec = (m.name, msg, false)
     let lowName = m.name.toLowerAscii()
-    result[lowName] = rec
-    result[lowName.replace("-", "")] = rec
+    rejected[lowName] = rec
+    rejected[lowName.replace("-", "")] = rec
     if m.alias.len > 0:
-      result[m.alias.toLowerAscii()] = rec
+      rejected[m.alias.toLowerAscii()] = rec
       let normAlias = normalizeAliasKebab(m.alias)
       if normAlias.len > 0:
-        result[normAlias] = rec
+        rejected[normAlias] = rec
+  return rejected
 
-# --- Wire -> Named Overlays & Surface Loaders (ALL via Layer 1 `initSession` + `apply`) ---
+# --- Wire -> Named Overlays & Surface Loaders (ALL via Layer 1 `resolver`) ----
 
 proc parseSurfaceCliOverlays*(
     panel: CompiledPanel,
     surf: CompiledSurface,
-    allMetas: openArray[KnobMeta],
     args: openArray[string],
     readEnv = true,
     version = "",
     ignoreUnknownToml = false,
 ): Result[CliWireOutput, string] =
   let effVersion = if version.len > 0: version else: surf.version
+  let effIgnoreToml = ignoreUnknownToml or surf.ignoreUnknownToml
   let precText = formatPrecedence(
     panel.precedence, surf.speaks, surf.envPrefixes, tomlFlag = surf.tomlVia
   )
-  let (rejected, rejectedAbbrs) = buildRejectedFlags(panel, surf, allMetas)
+  let (rejected, rejectedAbbrs) = buildRejectedFlags(surf, panel.allMetas)
+  let wMetas = wireMetas(surf)
   var wire = ?parseCliWireOverlays(
-    surf.metas,
+    wMetas,
     surf.prog,
     effVersion,
     surf.envPrefixes,
@@ -665,7 +713,7 @@ proc parseSurfaceCliOverlays*(
     readEnv = readEnv and (WireCodec.wcEnv in surf.speaks),
     supportToml = WireCodec.wcToml in surf.speaks,
     tomlFlag = surf.tomlVia,
-    ignoreUnknownToml = ignoreUnknownToml,
+    ignoreUnknownToml = effIgnoreToml,
     precedenceText = precText,
     precedence = panel.precedence,
     rejectedFlags = rejected,
@@ -688,15 +736,11 @@ proc loadSurfaceCli*[T](
     version = "",
     validate = true,
     ignoreUnknownToml = false,
-    allMetas: openArray[KnobMeta] = @[],
-    baseDefaults: openArray[tuple[key, val: string]] = @[],
     invariant: KnobInvariant[T] = nil,
 ): Result[KnobLoad[T], string] =
-  let effAllMetas = if allMetas.len > 0: @allMetas else: schemaMetas(initState)
   let wire = ?parseSurfaceCliOverlays(
     panel,
     surf,
-    effAllMetas,
     args,
     readEnv = readEnv,
     version = version,
@@ -711,75 +755,43 @@ proc loadSurfaceCli*[T](
     var sess = ?initSurfaceSession(
       panel,
       initState,
-      metas = canonicalSurfaceMetas(surf),
+      metas = surf.metas,
       invariant = invariant,
       validate = false,
       baseNotices = wire.notices,
-      baseDefaults = baseDefaults,
+      surfaceDefaults = surfaceDefaultEntries(surf),
       baseRequiredMsgs = surf.requiredMsgs,
       baseForbiddenKeys = surf.forbiddenKeys,
-      schemaBaseState = T(),
-      hasSchemaBase = true,
+      canonicalToWire = surf.canonicalToWire,
     )
     ?panel.apply(sess, wire.overlays, invariant = invariant, validate = validate)
     return ok(KnobLoad[T](kind: KnobLoadKind.klLoaded, session: sess))
 
-func buildJsonKeyLookup(
-    metas: openArray[KnobMeta], wireToCanonical: Table[string, string]
-): Table[string, string] =
-  result = initTable[string, string](max(16, metas.len * 3))
-  for m in metas:
-    let canon = wireToCanonical.getOrDefault(m.name, m.name)
-    result[m.name] = canon
+func buildJsonKeyLookup(surf: CompiledSurface): Table[string, string] =
+  let wMetas = wireMetas(surf)
+  var lookup = initTable[string, string](max(16, wMetas.len * 3))
+  for m in wMetas:
+    let canon = surf.wireToCanonical.getOrDefault(m.name, m.name)
+    lookup[m.name] = canon
     let dashless = m.name.replace("-", "")
-    if not result.hasKey(dashless):
-      result[dashless] = canon
+    if not lookup.hasKey(dashless):
+      lookup[dashless] = canon
     if m.alias.len > 0:
       let lowA = m.alias.toLowerAscii()
-      if not result.hasKey(lowA):
-        result[lowA] = canon
+      if not lookup.hasKey(lowA):
+        lookup[lowA] = canon
       let normA = normalizeAliasKebab(m.alias)
-      if normA.len > 0 and not result.hasKey(normA):
-        result[normA] = canon
-
-proc peekJsonBool*(
-    jsonStr, canonicalKey: string, default = true
-): Result[bool, string] =
-  ## Peeks a top-level boolean switch (kebab or mechanical camelCase) from flat JSON.
-  let entries = ?parseJsonFlatObject(jsonStr)
-  let targetKebab = canonicalKey.toLowerAscii()
-  let targetDashless = targetKebab.replace("-", "")
-  var val = default
-  var seenKey = ""
-  for entry in entries:
-    let lk = entry.key.toLowerAscii()
-    if lk == targetKebab or lk == targetDashless:
-      if seenKey.len > 0:
-        return err(
-          "config option '" & canonicalKey & "' was set twice, via '" & seenKey &
-            "' and '" & entry.key & "'"
-        )
-      seenKey = entry.key
-      if entry.kind == FlatJsonKind.fjkNull:
-        val = default
-      elif entry.kind != FlatJsonKind.fjkValue or entry.val.isSeq or
-          entry.val.items.len != 1:
-        return err("invalid value for '" & entry.key & "': expected boolean")
-      else:
-        val = parseKnobScalar(bool, entry.val.items[0]).valueOr:
-          return err("invalid value for '" & entry.key & "': " & error)
-  return ok(val)
+      if normA.len > 0 and not lookup.hasKey(normA):
+        lookup[normA] = canon
+  return lookup
 
 proc parseSurfaceJsonOverlay*(
-    panel: CompiledPanel,
-    surf: CompiledSurface,
-    allMetas: openArray[KnobMeta],
-    jsonStr: string,
+    panel: CompiledPanel, surf: CompiledSurface, jsonStr: string
 ): Result[KnobOverlay, string] =
   ## Parses a flat RFC 8259 JSON object into a single named `KnobOverlay(rank: krJson, name: "json")`.
   let entries = ?parseJsonFlatObject(jsonStr)
-  let rejected = buildJsonRejected(panel, surf, allMetas)
-  let surfLookup = buildJsonKeyLookup(surf.metas, surf.wireToCanonical)
+  let rejected = buildJsonRejected(surf, panel.allMetas)
+  let surfLookup = buildJsonKeyLookup(surf)
   var
     seen = initTable[string, string]()
     jsonEntries: seq[OverlayEntry]
@@ -800,16 +812,17 @@ proc parseSurfaceJsonOverlay*(
       seen[cKey] = entry.key
       if entry.kind == FlatJsonKind.fjkNull:
         continue
+      if entry.kind == FlatJsonKind.fjkObject:
+        if firstValueErr.len == 0:
+          firstValueErr =
+            "invalid value for '" & entry.key &
+            "': nested JSON objects are not supported"
+        continue
       if entry.kind == FlatJsonKind.fjkBadArray:
         if firstValueErr.len == 0:
           firstValueErr =
             "invalid value for '" & entry.key &
-            "': expected flat array of scalars or objects (no nested arrays or null)"
-        continue
-      if entry.kind notin {FlatJsonKind.fjkValue, FlatJsonKind.fjkObject}:
-        if firstValueErr.len == 0:
-          firstValueErr =
-            "invalid value for '" & entry.key & "': expected scalar, object, or array"
+            "': expected flat array of scalars (no nested objects, arrays, or null)"
         continue
       jsonEntries.add(OverlayEntry(key: cKey, val: entry.val, source: entry.key))
       continue
@@ -839,30 +852,30 @@ proc parseSurfaceJsonOverlay*(
 proc parseSurfaceJson*[T](
     panel: CompiledPanel,
     surf: CompiledSurface,
-    allMetas: openArray[KnobMeta],
     initState: T,
     jsonStr: string,
     validate = true,
-    baseDefaults: openArray[tuple[key, val: string]] = @[],
     invariant: KnobInvariant[T] = nil,
-): Result[KnobLoad[T], string] =
-  let ov = ?parseSurfaceJsonOverlay(panel, surf, allMetas, jsonStr)
+): Result[KnobSession[T], string] =
+  ## Parses a flat RFC 8259 JSON object directly into a live Layer 1 `KnobSession[T]`.
+  let ov = ?parseSurfaceJsonOverlay(panel, surf, jsonStr)
   var sess = ?initSurfaceSession(
     panel,
     initState,
-    metas = canonicalSurfaceMetas(surf),
+    metas = surf.metas,
     invariant = invariant,
     validate = false,
-    baseDefaults = baseDefaults,
+    surfaceDefaults = surfaceDefaultEntries(surf),
     baseRequiredMsgs = surf.requiredMsgs,
     baseForbiddenKeys = surf.forbiddenKeys,
-    schemaBaseState = T(),
-    hasSchemaBase = true,
+    canonicalToWire = surf.canonicalToWire,
   )
   if ov.entries.len > 0:
     ?panel.apply(sess, ov, invariant = invariant, validate = validate)
   else:
-    ?panel.apply(sess, newSeq[KnobOverlay](), invariant = invariant, validate = validate)
-  return ok(KnobLoad[T](kind: KnobLoadKind.klLoaded, session: sess))
+    ?panel.apply(
+      sess, newSeq[KnobOverlay](), invariant = invariant, validate = validate
+    )
+  return ok(sess)
 
 {.pop.}

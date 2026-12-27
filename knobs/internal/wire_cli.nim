@@ -2,7 +2,10 @@
 
 {.push raises: [].}
 
-import std/[algorithm, os, sets, strutils, tables], results
+import std/[algorithm, os, sets, strutils, tables]
+
+import results
+
 import ./[parsers, types, wire_json, wire_toml]
 
 type
@@ -34,9 +37,10 @@ const
   krJson* = KnobRank("json")
 
 func normalizeEnvPrefix*(prefix: string): string =
-  prefix.strip().toUpperAscii().multiReplace(("-", "_"), (" ", "_")).strip(
-    leading = false, trailing = true, chars = {'_'}
-  ) & "_"
+  return
+    prefix.strip().toUpperAscii().multiReplace(("-", "_"), (" ", "_")).strip(
+      leading = false, trailing = true, chars = {'_'}
+    ) & "_"
 
 func isValidEnvPrefix*(prefix: string): bool =
   ## True when `normalizeEnvPrefix(prefix)` is a valid non-empty POSIX env prefix.
@@ -94,8 +98,15 @@ func formatSchemaHelp*(header, footer: string, metas: openArray[KnobMeta]): stri
     if m.hidden:
       continue
     let label =
-      if m.abbr.len > 0: "-" & m.abbr & ", --" & m.name else: "--" & m.name
-    let pad = if label.len < 32: repeat(' ', 32 - label.len) else: " "
+      if m.abbr.len > 0:
+        "-" & m.abbr & ", --" & m.name
+      else:
+        "--" & m.name
+    let pad =
+      if label.len < 32:
+        repeat(' ', 32 - label.len)
+      else:
+        " "
     var line = "  " & label & pad & "  " & m.desc
     var tags: seq[string]
     if m.required:
@@ -127,6 +138,7 @@ func formatPrecedence*(
     tomlFlag = "config-file",
 ): string =
   var parts: seq[string]
+  var sawDefault = false
   for rank in precedence:
     case string(rank)
     of "cli":
@@ -144,8 +156,11 @@ func formatPrecedence*(
         parts.add("JSON")
     of "default":
       parts.add("defaults")
+      sawDefault = true
     else:
       parts.add($rank)
+  if not sawDefault:
+    parts.add("defaults")
   return parts.join(" > ")
 
 func safeOptionPrefix*(arg: string): string =
@@ -163,8 +178,10 @@ func recordCliVal(
     values.mgetOrPut(key, SourcedVal()).val.items.add(knobRaw(val))
   else:
     let cv =
-      if key in sets.repeatableFlags: knobSeq(@[knobRaw(val)])
-      else: knobVal(knobRaw(val))
+      if key in sets.repeatableFlags:
+        knobSeq(@[knobRaw(val)])
+      else:
+        knobVal(knobRaw(val))
     values[key] = SourcedVal(source: src, rank: krCli, val: cv)
 
 func parseCliArgs*(
@@ -190,13 +207,21 @@ func parseCliArgs*(
           "unexpected positional argument"
       )
     let isLong = arg.startsWith("--")
-    let body = if isLong: arg[2 .. ^1] else: arg[1 .. ^1]
+    let body =
+      if isLong:
+        arg[2 .. ^1]
+      else:
+        arg[1 .. ^1]
     var sepIdx = -1
     for idx, ch in body:
       if ch in {'=', ':'}:
         sepIdx = idx
         break
-    let rawKey = if sepIdx >= 0: body[0 ..< sepIdx] else: body
+    let rawKey =
+      if sepIdx >= 0:
+        body[0 ..< sepIdx]
+      else:
+        body
     let key =
       if isLong:
         let lk = rawKey.toLowerAscii()
@@ -256,6 +281,12 @@ func parseCliArgs*(
       i.inc(2)
   return ok((KnobLoadKind.klLoaded, values))
 
+func firstWhitespaceToken(s: string): string =
+  var stop = 0
+  while stop < s.len and s[stop] notin {' ', '\t', '\r', '\n'}:
+    stop.inc()
+  return s[0 ..< stop]
+
 func looksLikeIpv6BracketToken(tok: string): bool =
   let closeIdx = tok.find(']')
   if closeIdx <= 2:
@@ -264,7 +295,11 @@ func looksLikeIpv6BracketToken(tok: string): bool =
     return false
   let inner = tok[1 ..< closeIdx]
   let pctIdx = inner.find('%')
-  let addrPart = if pctIdx >= 0: inner[0 ..< pctIdx] else: inner
+  let addrPart =
+    if pctIdx >= 0:
+      inner[0 ..< pctIdx]
+    else:
+      inner
   if pctIdx >= 0:
     let zone = inner[pctIdx + 1 .. ^1]
     if zone.len == 0:
@@ -278,15 +313,17 @@ func looksLikeIpv6BracketToken(tok: string): bool =
       colons.inc()
     elif ch notin {'0' .. '9', 'a' .. 'f', 'A' .. 'F', '.'}:
       return false
-  colons >= 2
+  return colons >= 2
 
 proc parseEnvSeq*(raw: string): Result[KnobVal, string] =
   ## Parses RFC 8259 JSON arrays (`[...]`) or whitespace-separated scalar lists.
   let trimmed = raw.strip()
   if trimmed.len == 0:
     return ok(knobSeq(@[]))
+  if trimmed.len > MaxJsonBytes:
+    return err("environment list exceeds maximum size limit")
   if trimmed[0] == '[':
-    let firstTok = trimmed.splitWhitespace()[0]
+    let firstTok = firstWhitespaceToken(trimmed)
     if not looksLikeIpv6BracketToken(firstTok):
       let parsed =
         parseJsonScalarArray(trimmed, "invalid JSON array in environment variable")
@@ -341,16 +378,18 @@ proc readEnvVars*(
   try:
     for rawKey, _ in envPairs():
       let nk =
-        when defined(windows): rawKey.toUpperAscii()
-        else: rawKey
+        when defined(windows):
+          rawKey.toUpperAscii()
+        else:
+          rawKey
       if not nk.startsWith(envPrefix) or nk in knownEnvKeys or nk in claimedEnvKeys:
         continue
       let tailKebab = nk[envPrefix.len .. ^1].toLowerAscii().replace("_", "-")
       if rejectedFlags.hasKey(tailKebab):
         return err(rejectedFlags.getOrDefault(tailKebab).replace("$key", rawKey))
       unknownEnv.add(rawKey)
-  except CatchableError:
-    discard
+  except OSError as e:
+    return err("failed to read environment variables: " & e.msg)
   unknownEnv.sort()
   return ok((values, unknownEnv))
 
@@ -389,9 +428,7 @@ func buildHelpText*(
   return formatSchemaHelp(header, footer, metas)
 
 proc collectEnvLayers(
-    envPrefixes: openArray[string],
-    sets: FlagSets,
-    rejectedFlags: Table[string, string],
+    envPrefixes: openArray[string], sets: FlagSets, rejectedFlags: Table[string, string]
 ): Result[
     tuple[layers: seq[Table[string, SourcedVal]], notices: seq[KnobNotice]], string
 ] =
@@ -426,8 +463,7 @@ proc collectEnvLayers(
   for envKey in unknownEnv:
     notices.add(
       KnobNotice(
-        level: KnobNoticeLevel.knWarn,
-        kind: KnobNoticeKind.nkUnknownEnv,
+        kind: KnobNoticeKind.nkUnknownKey,
         key: envKey,
         reason: "unknown environment variable ignored",
         detail: envKey,
@@ -480,7 +516,7 @@ proc resolveAndLoadToml(
     return ok(initTable[string, SourcedVal]())
   if filePath.strip().len == 0:
     return err(tomlFlag & " path must not be empty")
-  readTomlFileValues(
+  return readTomlFileValues(
     filePath,
     sets.knownFlags,
     sets.repeatableFlags,
@@ -497,7 +533,7 @@ func toNamedOverlay(
   var entries = newSeqOfCap[OverlayEntry](vals.len)
   for k, sv in vals.pairs():
     entries.add(OverlayEntry(key: k, val: sv.val, source: sv.source))
-  KnobOverlay(rank: rank, name: name, entries: entries)
+  return KnobOverlay(rank: rank, name: name, entries: entries)
 
 proc parseCliWireOverlays*(
     metas: openArray[KnobMeta],
@@ -541,7 +577,10 @@ proc parseCliWireOverlays*(
       rawCliVals = rawCli.values
 
   let order =
-    if precedence.len > 0: @precedence else: @[krCli, krEnv, krToml, krDefault]
+    if precedence.len > 0:
+      @precedence
+    else:
+      @[krCli, krEnv, krToml, krDefault]
   var envLayers: seq[Table[string, SourcedVal]]
   var notices: seq[KnobNotice]
   if readEnv and krEnv in order:
@@ -575,8 +614,7 @@ proc parseCliWireOverlays*(
         overlays.add(toNamedOverlay(krCli, "cli", rawCliVals))
     else:
       discard
-  return ok(
-    CliWireOutput(kind: KnobLoadKind.klLoaded, overlays: overlays, notices: notices)
-  )
+  return
+    ok(CliWireOutput(kind: KnobLoadKind.klLoaded, overlays: overlays, notices: notices))
 
 {.pop.}
