@@ -636,3 +636,163 @@ suite "Layer 2 surface rename/describe/error translation and Layer 1 OverlayBuil
             )
         )
       )
+      # Strict JSON `removed` collision, `jsonKeys` without `json`, padded `removed`,
+      # and tombstoning a renamed knob's old key — each paired with a positive control.
+      compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["json", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "OkCamelRemovedOldAfterRename",
+                speaks: @["json"],
+                jsonKeys: JsonKeyStyle.jksCamel,
+                admits: @["tcp-port"],
+                renames: @[("tcp-port", "listen-port")],
+                removed: @[KnobKeyMsgRule(key: "tcpPort", msg: "use listenPort")],
+              ),
+            )
+        )
+      )
+      not compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["json", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "BadCamelRemoved",
+                speaks: @["json"],
+                jsonKeys: JsonKeyStyle.jksCamel,
+                admits: @["tcp-port"],
+                removed: @[KnobKeyMsgRule(key: "tcpPort", msg: "collides")],
+              ),
+            )
+        )
+      )
+      compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["json", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "OkKebabRemoved",
+                speaks: @["json"],
+                jsonKeys: JsonKeyStyle.jksKebab,
+                admits: @["tcp-port"],
+                removed: @[KnobKeyMsgRule(key: "tcpPort", msg: "use kebab")],
+              ),
+            )
+        )
+      )
+      not compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["json", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "BadKebabRemoved",
+                speaks: @["json"],
+                jsonKeys: JsonKeyStyle.jksKebab,
+                admits: @["tcp-port"],
+                removed: @[KnobKeyMsgRule(key: "tcp-port", msg: "collides")],
+              ),
+            )
+        )
+      )
+      compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["cli", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "OkCliDefaultJsonKeys", speaks: @["cli"], admits: @["tcp-port"]
+              ),
+            )
+        )
+      )
+      not compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p = compilePanel(PanelSpec(precedence: @["cli", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "BadCliJsonKeys",
+                speaks: @["cli"],
+                jsonKeys: JsonKeyStyle.jksCamel,
+                admits: @["tcp-port"],
+              ),
+            )
+        )
+      )
+      not compiles(
+        (
+          block:
+            const groups = [
+              (
+                "g",
+                "G",
+                @[KnobMeta(name: "tcp-port", desc: "Port.", typeName: "uint16")],
+              )
+            ]
+            const p =
+              compilePanel(PanelSpec(precedence: @["cli", "json", "default"]), groups)
+            const _ = compileSurface(
+              p,
+              SurfaceSpec(
+                name: "BadPaddedRemoved",
+                speaks: @["cli", "json"],
+                jsonKeys: JsonKeyStyle.jksCamel,
+                admits: @["tcp-port"],
+                removed: @[KnobKeyMsgRule(key: " oldKey ", msg: "padded")],
+              ),
+            )
+        )
+      )

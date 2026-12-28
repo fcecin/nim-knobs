@@ -11,6 +11,10 @@ import results
 import ./[gates, parsers, reflect, types]
 
 type
+  WireKeyMap = object
+    renames: Table[string, string]
+    camel: bool
+
   KnobSessionCore[T] = object
     data: T
     prov: KnobProvenance
@@ -22,6 +26,8 @@ type
     baseRequiredMsgs: Table[string, string]
     baseForbiddenKeys: seq[string]
     canonicalToWire: Table[string, string]
+    jsonCamelKeys: bool
+    diagCamelKeys: bool
     invariant: KnobInvariant[T]
     appliedOverlays: seq[KnobOverlay]
     deferredChildren: Table[string, SourcedVal]
@@ -125,10 +131,18 @@ func effectiveMetasWithProv[T](
         metas.add(m)
   return metas
 
-func dispKey(keyMap: Table[string, string], key: string): string =
-  if keyMap.len == 0:
-    return key
-  return keyMap.getOrDefault(key, key)
+func dispKey(keyMap: WireKeyMap, key: string): string =
+  let base =
+    if keyMap.renames.len == 0:
+      key
+    else:
+      keyMap.renames.getOrDefault(key, key)
+  if keyMap.camel:
+    return kebabToCamel(base)
+  return base
+
+func sessionJsonCamelKeys*[T](s: KnobSession[T]): bool =
+  return s.core.jsonCamelKeys
 
 func state*[T](s: KnobSession[T]): lent T =
   return s.core.data
@@ -182,16 +196,16 @@ func collectSessionWireFields*[T](s: KnobSession[T]): seq[WireField] =
     collectWireFields(s.core.data, rawFields)
   if s.core.baseMetas.len == 0 and s.core.canonicalToWire.len == 0:
     return rawFields
-  let metas = effectiveMetasWithProv(s.core.data, s.core.baseMetas, s.core.prov)
   var allowed = initHashSet[string]()
-  for m in metas:
+  for m in s.core.baseMetas:
     allowed.incl(m.name)
+  let wireMap = WireKeyMap(renames: s.core.canonicalToWire, camel: false)
   var filtered = newSeqOfCap[WireField](rawFields.len)
   for f in rawFields:
     if s.core.baseMetas.len > 0 and f.key notin allowed:
       continue
     var nf = f
-    nf.key = dispKey(s.core.canonicalToWire, f.key)
+    nf.key = dispKey(wireMap, f.key)
     filtered.add(nf)
   return filtered
 
@@ -201,6 +215,7 @@ func `$`*[T](s: KnobSession[T]): string =
 func explain*[T](s: KnobSession[T]): string =
   ## Renders every knob's effective value (`Secret[T]` self-redacts) and winning source.
   let metas = effectiveMetasWithProv(s.core.data, s.core.baseMetas, s.core.prov)
+  let keyMap = WireKeyMap(renames: s.core.canonicalToWire, camel: s.core.diagCamelKeys)
   var lines = newSeqOfCap[string](metas.len)
   for m in metas:
     let valStr =
@@ -208,7 +223,7 @@ func explain*[T](s: KnobSession[T]): string =
         s.readStrFn(s.core.data, m.name).get("")
       else:
         readKnobStr(s.core.data, m.name).get("")
-    let label = dispKey(s.core.canonicalToWire, m.name)
+    let label = dispKey(keyMap, m.name)
     var line = label & "=" & valStr & " [" & s.source(m.name) & "]"
     if s.core.deferredChildren.hasKey(m.name):
       line.add(" (deferred: gate off)")
@@ -351,7 +366,7 @@ func applyImpliesStep[T](
     obj: var T,
     baseObj: T,
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
     origProv: KnobProvenance,
     prov: var KnobProvenance,
     deferred: var Table[string, SourcedVal],
@@ -440,7 +455,7 @@ proc replayReadyDeferred[T](
     prov: KnobProvenance,
     deferred: var Table[string, SourcedVal],
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
 ): Result[bool, string] =
   var anyReplayed = false
   while true:
@@ -492,7 +507,7 @@ proc stabilizeLawsAndReplay[T](
     obj: var T,
     baseObj: T,
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
     prov: var KnobProvenance,
     deferred: var Table[string, SourcedVal],
     sources: var Table[string, string],
@@ -567,7 +582,7 @@ func checkRequires[T](
     baseDefaultKeys: HashSet[string],
     deferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
 ): Result[void, string] =
   for rule in p.requires:
     if not isKnobActive(
@@ -594,7 +609,7 @@ func checkConflicts[T](
     baseDefaultKeys: HashSet[string],
     deferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
 ): Result[void, string] =
   if p.conflicts.len == 0:
     return ok()
@@ -621,7 +636,7 @@ func collectGateNotices[T](
     obj: T,
     prov: KnobProvenance,
     deferred: Table[string, SourcedVal],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
 ): seq[KnobNotice] =
   let metaParent = panelGateParentMap(panel, metas)
   var parentIdx: Table[string, int]
@@ -660,6 +675,7 @@ func collectGateNotices[T](
       key: dKey,
       reason: "ignored because gate '" & dGate & "' is not enabled",
       detail: dGate,
+      rank: prov.getOrDefault(m.name),
     )
     if parentIdx.hasKey(offParent):
       byParent[parentIdx.getOrDefault(offParent)].add(n)
@@ -684,7 +700,7 @@ func joinBucketSources(buckets: openArray[PrependBucket]): string =
   return parts.join(" + ")
 
 func formatMandatoryProbeErr(
-    entry: OverlayEntry, probe: KnobProbeResult, keyMap: Table[string, string]
+    entry: OverlayEntry, probe: KnobProbeResult, keyMap: WireKeyMap
 ): string =
   if entry.mandatoryMsg.len > 0:
     return entry.mandatoryMsg
@@ -696,7 +712,7 @@ func formatMandatoryProbeErr(
 proc checkActiveRequired[T](
     effMetas: openArray[KnobMeta],
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
     obj: T,
     prov: KnobProvenance,
     baseDefaultKeys: HashSet[string],
@@ -739,7 +755,7 @@ proc mergeRankedOverlays[T](
     panel: CompiledPanel,
     effBaseState: T,
     sortedOverlays: openArray[KnobOverlay],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
 ): Result[MergedOverlayState, string] =
   ## Step 1: Merge winning explicit scalar values and ranked `prepend` buckets.
   ## Step 4 enforces `mandatory` postconditions on final scalars and `prepend` lists.
@@ -790,7 +806,7 @@ proc applyMergedByGateDepth[T](
     surfaceDefaults: openArray[OverlayEntry],
     merged: MergedOverlayState,
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
     nextProv: var KnobProvenance,
     nextDeferred: var Table[string, SourcedVal],
     nextSources: var Table[string, string],
@@ -866,7 +882,7 @@ proc verifyMandatoryAndNotices[T](
     nextSources: Table[string, string],
     nextDeferred: Table[string, SourcedVal],
     parentOf: Table[string, string],
-    keyMap: Table[string, string],
+    keyMap: WireKeyMap,
     nextNotices: var seq[KnobNotice],
 ): Result[void, string] =
   ## Step 4: Validate entries, enforce `mandatory` locks, and emit `nkShadowed` notices.
@@ -945,6 +961,8 @@ proc verifyMandatoryAndNotices[T](
             key: dispKey(keyMap, entry.key),
             reason: "overridden by " & winSource,
             detail: "used=" & probe.curStr & " discarded=" & probe.valStr,
+            rank: ov.rank,
+            winnerRank: nextProv.getOrDefault(entry.key),
           )
         )
   return ok()
@@ -971,7 +989,7 @@ proc resolveSession[T](
     else:
       schemaMetas(effBaseState)
   let parentOf = panelGateParentMap(panel, effMetas)
-  let keyMap = core.canonicalToWire
+  let keyMap = WireKeyMap(renames: core.canonicalToWire, camel: core.diagCamelKeys)
 
   var sortedOverlays = candidateOverlays
   sortedOverlays.sort(
@@ -1107,6 +1125,8 @@ proc initSurfaceSession*[T](
     baseRequiredMsgs: Table[string, string] = initTable[string, string](),
     baseForbiddenKeys: openArray[string] = @[],
     canonicalToWire: Table[string, string] = initTable[string, string](),
+    jsonCamelKeys = false,
+    diagCamelKeys = false,
 ): Result[KnobSession[T], string] =
   ## Internal Layer 2 entry point constructing a `KnobSession[T]` with surface metadata.
   let effMetas =
@@ -1132,6 +1152,8 @@ proc initSurfaceSession*[T](
       baseRequiredMsgs: baseRequiredMsgs,
       baseForbiddenKeys: @baseForbiddenKeys,
       canonicalToWire: canonicalToWire,
+      jsonCamelKeys: jsonCamelKeys,
+      diagCamelKeys: diagCamelKeys,
       invariant: invariant,
     ),
   )
@@ -1162,18 +1184,7 @@ proc applyOverlaysImpl[T](
     return err("uninitialized KnobSession: construct via initSession")
   if panel != session.panel:
     return err("panel mismatch: session was initialized with a different panel")
-  var nextApplied = session.core.appliedOverlays
-  for ov in overlays:
-    var replacedIdx = -1
-    if ov.name.len > 0:
-      for i in 0 ..< nextApplied.len:
-        if nextApplied[i].rank == ov.rank and nextApplied[i].name == ov.name:
-          replacedIdx = i
-          break
-    if replacedIdx >= 0:
-      nextApplied[replacedIdx] = ov
-    else:
-      nextApplied.add(ov)
+  let nextApplied = collapseNamedOverlays(session.core.appliedOverlays, overlays)
   return session.resolveFn(
     panel, session.core, nextApplied, invariant, validate, checkRequired, false
   )

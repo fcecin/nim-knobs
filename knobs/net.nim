@@ -24,6 +24,8 @@ func parseIpAddressScalar(s: KnobScalar): Result[IpAddress, string] =
     return err("invalid IP address")
 
 func parsePortScalar(s: KnobScalar): Result[Port, string] =
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt}:
     return err("expected port number (0-65535)")
   let p = parseUnsignedValue[uint16](s.raw).valueOr:

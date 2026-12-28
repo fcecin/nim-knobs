@@ -241,6 +241,8 @@ func parseEnumIgnoreCase*[E: enum](s: string): Result[E, string] =
   return err("invalid value (expected " & allowed.join(", ") & ")")
 
 func expectStringScalar*(s: KnobScalar): Result[string, string] =
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind in {KnobScalarKind.ksRaw, KnobScalarKind.ksString}:
     return ok(s.raw)
   return err("expected string")
@@ -254,12 +256,16 @@ func parseKnobScalar*(_: typedesc[bool], s: KnobScalar): Result[bool, string] =
     return ok(s.raw == "true")
   of KnobScalarKind.ksRaw:
     return parseBoolValue(s.raw)
+  of KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   else:
     return err("expected boolean")
 
 func parseKnobScalar*[T: SomeSignedInt](
     _: typedesc[T], s: KnobScalar
 ): Result[T, string] =
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt}:
     return err("expected integer")
   return parseSignedValue[T](s.raw)
@@ -267,11 +273,15 @@ func parseKnobScalar*[T: SomeSignedInt](
 func parseKnobScalar*[T: SomeUnsignedInt](
     _: typedesc[T], s: KnobScalar
 ): Result[T, string] =
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt}:
     return err("expected non-negative integer")
   return parseUnsignedValue[T](s.raw)
 
 func parseKnobScalar*[T: SomeFloat](_: typedesc[T], s: KnobScalar): Result[T, string] =
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt, KnobScalarKind.ksFloat}:
     return err("expected float")
   return parseFloatValue[T](s.raw)
@@ -283,6 +293,8 @@ proc parseKnobScalar*[T](
     _: typedesc[Secret[T]], s: KnobScalar
 ): Result[Secret[T], string] =
   mixin parseKnobScalar
+  if s.raw == "<redacted>":
+    return err("invalid secret value")
   let inner = parseKnobScalar(T, s).valueOr:
     return err("invalid secret value")
   return ok(secret(inner))
@@ -292,6 +304,11 @@ proc assignField*[T](dst: var T, key: string, val: KnobVal): Result[void, string
   mixin parseKnobScalar
   template fail(reason: string): Result[void, string] =
     err("invalid value for '" & key & "': " & reason)
+
+  when isSecretKnobType[T]():
+    for item in val.items:
+      if item.raw == "<redacted>":
+        return fail("invalid secret value")
 
   when T is Secret:
     type Inner = typeof(dst.reveal())

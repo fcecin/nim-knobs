@@ -11,8 +11,9 @@ Configuration usually breaks when multiple authorities (CLI flags, env vars, con
 
 `nim-knobs` splits cleanly into two layers backed by one resolution engine:
 
-- **Layer 1 (`import knobs/core`):** pure `knobs` and `panel` DSL macros (or raw `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas + `compilePanel`), open ranked precedence (`a > b > c > default`), four compile-time-checked graph laws (`==>`, `-->`, `?>`, `><`), Nim `check` invariants (`KnobInvariant[T]`), list `prepend`, `mandatory` locks, `Secret[T]` redaction, compile-time-checked `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), replaceable/retractable named overlays (`apply`, `retract`, `retractMany`), transactional `updatePriv`, structured `KnobNotice` diagnostics (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey`), CTFE `verify`, `diff`, `diffOverlay`, `outranks`, and `source()`/`explain()`. Imports zero `std/os`, `std/net`, wire codecs, or surface types.
-- **Layer 2 (`import knobs`):** top-level `surface Name(PanelOrKnobs):` macro projecting either a `panel` or a standalone `knobs` struct onto CLI flags, OS environment prefixes, flat TOML 1.0, and strict flat RFC 8259 JSON (`admits`, `forbids`, `requires`, `removed`, `hidden`, `defaults`, `rename`, `describe`), plus `loadToml`, `parseToml`, and redacted flat serializers `toToml` and `toJson`.
+- **Layer 1 (`import knobs/core`):** pure `knobs` and `panel` DSL macros (or raw `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas + `compilePanel`), open ranked precedence (`a > b > c > default`), four compile-time-checked graph laws (`==>`, `-->`, `?>`, `><`), Nim `check` invariants (`KnobInvariant[T]`), list `prepend`, `mandatory` locks, `Secret[T]` redaction, compile-time-checked `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), replaceable/retractable named overlays (`apply`, `retract`, `retractMany`), transactional `updatePriv`, structured `KnobNotice` diagnostics (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey` with `rank`/`winnerRank`), CTFE `verify`, `diff`, `fieldsDiffer`, `diffOverlay`, `outranks`, and `source()`/`explain()`. Pure Layer 1 has no OS, network, wire-codec, or surface imports.
+- **Layer 2 (`import knobs`):** top-level `surface Name(PanelOrKnobs):` macro projecting a `panel` or standalone `knobs` struct onto CLI flags, OS environment prefixes, flat TOML 1.0, and strict flat RFC 8259 JSON (`speaks json` / `json(keys = flexible|kebab|camel)`, `admits`, `forbids`, `requires`, `removed`, `hidden`, `defaults`, `rename`, `describe`), emitting `init<Surf>Session`, `wireMetas<Surf>`, `overlays` composition on `load<Surf>`/`parse<Surf>`, plus `loadToml`, `parseToml`, `toToml`, and `toJson` (with optional `camelKeys = true`).
+- **Opt-in extensions:** `import knobs/scalars` (`Seconds` and custom scalar parser helpers), `import knobs/json` (`parseJsonFlatObject`, `peekJsonScalar`, `knobJsonObject`, `escapeJsonStr`, `toJson` for typed leaf JSON objects and multi-surface JSON dispatch), `import knobs/testing` (bounded automatic effect-coverage probing via `verifyKnobEffects` / `auditKnobEffects`), and `import knobs/net` (`IpAddress` / `Port`).
 
 ## Quick start: Layer 1 pure policy panel
 
@@ -83,7 +84,7 @@ echo session.explain() # Secret[T] always renders as <redacted>.
 
 ## Multi-surface wire frontends (`surface`)
 
-Attach one or more top-level `surface Name(Panel):` declarations (in the same module or a downstream wire module) to generate drift-free surface initializers (`init<Surf>`), metadata (`metas<Surf>`), wire-to-overlay parsers (`parse<Surf>Overlays` / `parse<Surf>Overlay`), `--help` text (`help<Surf>`), and full loaders: CLI/env/TOML surfaces return `Result[KnobLoad[State], string]`, while JSON-only surfaces return `Result[KnobSession[State], string]` directly.
+Attach one or more top-level `surface Name(Panel):` declarations (in the same module or a downstream wire module) to generate drift-free surface initializers (`init<Surf>`, `init<Surf>Session`), canonical and wire-projected metadata (`metas<Surf>`, `wireMetas<Surf>`), wire-to-overlay parsers (`parse<Surf>Overlays` / `parse<Surf>Overlay`), `--help` text (`help<Surf>`), and full loaders accepting optional extra `overlays`: CLI/env/TOML surfaces return `Result[KnobLoad[State], string]`, while JSON-only surfaces return `Result[KnobSession[State], string]` directly. JSON surfaces default to case- and dash-insensitive `flexible` matching (`api-token`, `apiToken`, `apitoken`) and can enforce exact case-sensitive contracts with `speaks json(keys = kebab)` or `speaks json(keys = camel)`.
 
 ```nim
 import knobs
@@ -171,32 +172,34 @@ Both `-->` and `><` share one unified definition of an active knob: behind a dis
 | `a --> b` | Active `a` requires active `b` (any knob type; mutual pairs `tlsCert --> tlsKey; tlsKey --> tlsCert` and `parent ?> child; parent --> child` are supported) | No self-requires (`a --> a`); cannot contradict a soft gate (`child --> ancestor`); every surface admitting `a` admits `b` (and non-admitted default-active `a` requires `b` to be admitted or provably always-on) |
 | `a ?> b` | `a` gates `b`; when `a` is off, `b` is validated, deferred (replayed if a later overlay opens `a`), and emits `nkGateIgnored` in `notices` for all non-default ranks; closing a gate cannot suppress a `mandatory` child | Parent is `bool`; acyclic; surface admitting `b` admits `a` |
 | `a >< b` | `a` and `b` are mutually exclusive (respects active gates) | No self-conflict; forced-active closure over `==>`/`-->`/`?>`, required knobs, gated required children, and irrevocable or non-admitted defaults across both zero-surface and surfaced panels |
-| `check expr: "msg"` | Native Nim value/range/cross-knob invariant (type-bound on `knobs` structs so selective imports, type aliases, and nested groups compose automatically) | Executed on struct defaults (when no `required` field is empty), panel defaults, and every surface's compiled defaults before codegen |
+| `check expr: "msg"` | Native Nim value/range/cross-knob invariant (type-bound on `knobs` structs so selective imports, type aliases, and nested groups compose automatically) | Executed on struct, panel, and surface defaults at CTFE whenever no active `required` knob is empty; always enforced at runtime once required values are supplied |
 | `prepend {k}` | Composes `seq` lists across overlays in precedence order (and application order within the same rank), replacing any static struct default; `mandatory` asserts the exact final resolved list | Target knob must be a `seq` |
 | `hidden {k}` / `removed k: "msg"` (on `surface`) | Hides keys from `--help` or emits a migration error on retired keys across CLI/env/TOML/JSON | `hidden` targets are admitted; `removed` keys cannot collide with live knobs, aliases, or abbreviations |
 | `verify<Panel>` | Validates constant policy/preset/mode overlays (pass `checkRequired = false` for partial overlays when a `knobs` struct has `required` knobs; `check` invariants still execute) | Runs full parser + precedence + law + `check` validation inside `static:` |
 
 ## Modules & dependencies
 
-- **`import knobs/core`** — pure Layer 1 resolver, CTFE law prover, `knobs` and `panel` DSL macros, `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), `KnobSession[T]`, `KnobOverlay`, `Secret[T]`, `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas, `apply`/`retract`/`retractMany`/`verify`/`diff`/`explain` (zero `std/os`, zero `std/net`, zero wire codecs, zero surface types).
-- **`import knobs`** — full Layer 1 + Layer 2 barrel adding the `surface` macro (`cli`, `env`, `toml`, `json`), `KnobLoad[T]`, `loadToml`, `parseToml`, `toToml`, and `toJson`.
-- **`import knobs/scalars`** — pure Layer 1 opt-in `Seconds` duration type, `Secret[T]`, `KnobScalar` constructors, and strict primitive/enum/duration parsers for custom `parseKnobScalar` hooks (zero `std/os`, zero `std/net`, zero wire codecs).
+- **`import knobs/core`** — pure Layer 1 resolver, CTFE law prover, `knobs` and `panel` DSL macros, `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), `KnobSession[T]`, `KnobOverlay`, `Secret[T]`, `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas, `apply`/`retract`/`retractMany`/`verify`/`diff`/`fieldsDiffer`/`explain` (no OS, network, wire-codec, or surface imports).
+- **`import knobs`** — Layer 1 + Layer 2 barrel adding the `surface` macro (`cli`, `env`, `toml`, `json`, `json(keys = flexible|kebab|camel)`), `KnobLoad[T]`, `loadToml`, `parseToml`, `toToml`, and `toJson`.
+- **`import knobs/scalars`** — Layer 1 opt-in `Seconds` duration type, `Secret[T]`, `KnobScalar` constructors (including `knobJsonObject`), and strict primitive/enum/duration parsers for custom `parseKnobScalar` hooks.
+- **`import knobs/json`** — opt-in OS-free strict RFC 8259 flat JSON toolkit (`parseJsonFlatObject`, `peekJsonScalar`, `escapeJsonStr`, `toJson`, `FlatJsonKind`, `FlatJsonEntry`, `knobJsonObject`, `kebabToCamel`) for custom leaf-object parsers and multi-surface JSON dispatch.
+- **`import knobs/testing`** — Layer 1 opt-in testing helpers (`fieldsDiffer`, `knobSamples`, `KnobEffectReport`, `auditKnobEffects`, `verifyKnobEffects`) that empirically probe whether every non-ignored knob affects a lowered target config (supply `setupOverlays`/`sampleOverrides` for custom or constrained domains).
 - **`import knobs/net`** — optional `IpAddress` and `Port` parsers (`std/net` is isolated here and never imported by `knobs/core` or `knobs`).
 
 See [Appendix A: Reference](docs/appendix-a-reference.md) for the full exported symbol index.
 
-**Dependencies:** Nim `>= 2.2.4` and `results >= 0.5.1` only. Zero `std/json`, zero `std/parsejson`, zero `std/net` in core, zero `confutils`, zero `-d:nimOldCaseObjects`.
+**Dependencies:** Nim `>= 2.2.4` and `results >= 0.5.1` only. Zero `std/json`, `std/parsejson`, `std/net` (in core), `confutils`, or `-d:nimOldCaseObjects`.
 
 ## Boundaries (by design)
 
-- **Strictly flat wire codecs:** TOML 1.0 flat key-value pairs (`string`, `bool`, decimal/hex/oct/bin `int`/`uint64`, finite `float`, flat arrays; rejects `[tables]`, dotted keys, `inf`/`nan`, dates) and strict RFC 8259 streaming flat JSON objects (full `uint64` range, finite floats, flat scalar arrays; rejects nested objects, object arrays, and duplicate keys). On JSON surfaces, `"forbiddenKey": null` is ignored as absent for FFI convenience while `"removedKey": null` still triggers its tombstone error.
+- **Strictly flat wire schemas with opt-in typed leaf JSON objects:** TOML 1.0 flat key-value pairs (`string`, `bool`, decimal/hex/oct/bin `int`/`uint64`, finite `float`, flat arrays; rejects `[tables]`, dotted keys, `inf`/`nan`, dates) and strict RFC 8259 streaming flat JSON objects (full `uint64` range, finite floats, flat arrays; top-level arrays reject nested arrays and `null` elements, and duplicate keys are rejected everywhere). Built-in scalar parsers reject `{...}` values with `"nested JSON objects are not supported"`, while custom `parseKnobScalar` hooks can explicitly decode validated `ksJsonObject` leaf payloads (bounded RFC 8259 JSON up to depth 32, including object arrays) via `knobs/json` and serialize them back through `toJson`. `toJson(session)` and `toToml(session)` project strictly admitted surface keys (redacting `Secret[T]` as `"<redacted>"`, which `Secret[T]` parsers reject on reload). On JSON surfaces, `"forbiddenKey": null` is ignored as absent for FFI convenience while `"removedKey": null` still triggers its tombstone error.
 - **Hierarchical precedence:** ranks are strictly ordered (`a > b > c > default`) with `mandatory` postcondition locks and rank-ordered list `prepend`; there is no peer-merge CRDT lattice.
-- **No subcommands or shell completions:** focused on configuration and policy panels.
+- **Focused CLI grammar:** no subcommands, shell completions, positional arguments, `--` end-of-options terminator, or glued short option values like `-p9000` (use `-p 9000`, `-p=9000`, or `--port=9000`).
 
 ## Running tests & building docs
 
 ```sh
-nimble test       # all 12 test suites on both --mm:orc and --mm:refc
+nimble test       # all 13 test suites on both --mm:orc and --mm:refc
 nimble examples   # compile and run all 4 standalone examples
 nimble lint       # verify formatting with nph --check
 nimble bookcheck  # verify every book listing and compiler-error block

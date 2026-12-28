@@ -10,6 +10,11 @@ import results
 import ./[gates, prover, reflect, resolver, types, wire_cli, wire_json]
 
 type
+  JsonKeyStyle* {.pure.} = enum
+    jksFlexible = "flexible"
+    jksKebab = "kebab"
+    jksCamel = "camel"
+
   KnobKeyMsgRule* = object
     key*, msg*: string
 
@@ -23,6 +28,7 @@ type
     descriptions*: seq[KnobKeyMsgRule]
     renames*: seq[tuple[key, wireName: string]]
     ignoreUnknownToml*: bool
+    jsonKeys*: JsonKeyStyle
 
   CompiledSurface* = object
     name*, prog*, version*, tomlVia*: string
@@ -36,6 +42,7 @@ type
     defaults*: seq[tuple[key, val: string]]
     wireToCanonical*, canonicalToWire*: Table[string, string]
     ignoreUnknownToml*: bool
+    jsonKeys*: JsonKeyStyle
 
   KnobLoad*[T] = object
     ## Layer 2 CLI load result where `klLoaded` holds a validated `KnobSession[T]`.
@@ -54,28 +61,77 @@ func `$`*[T](loaded: KnobLoad[T]): string =
   of KnobLoadKind.klLoaded:
     return "KnobLoad(kind: klLoaded, state: " & formatSessionState(loaded.session) & ")"
 
-func wireMetas*(surf: CompiledSurface): seq[KnobMeta] =
-  ## Projects `surf.metas` to wire names for CLI, env, TOML, JSON, and `--help`.
-  if surf.canonicalToWire.len == 0:
-    return surf.metas
-  var projected = newSeqOfCap[KnobMeta](surf.metas.len)
-  for m in surf.metas:
+func isCamelOnlyJson(surf: CompiledSurface): bool =
+  return surf.speaks == {WireCodec.wcJson} and surf.jsonKeys == JsonKeyStyle.jksCamel
+
+func jsonDisplayWireName(surf: CompiledSurface, canonical: string): string =
+  let base = surf.canonicalToWire.getOrDefault(canonical, canonical)
+  if surf.jsonKeys == JsonKeyStyle.jksCamel:
+    return kebabToCamel(base)
+  return base
+
+func jsonWireKeys(style: JsonKeyStyle, wireName, alias: string): seq[string] =
+  case style
+  of JsonKeyStyle.jksFlexible:
+    let lowName = wireName.toLowerAscii()
+    result.add(lowName)
+    let dashless = lowName.replace("-", "")
+    if dashless != lowName:
+      result.add(dashless)
+    if alias.len > 0:
+      let lowA = alias.toLowerAscii()
+      if lowA notin result:
+        result.add(lowA)
+      let normA = normalizeAliasKebab(alias)
+      if normA.len > 0:
+        if normA notin result:
+          result.add(normA)
+        let dashlessA = normA.replace("-", "")
+        if dashlessA.len > 0 and dashlessA notin result:
+          result.add(dashlessA)
+  of JsonKeyStyle.jksKebab:
+    result.add(wireName)
+    if alias.len > 0 and alias notin result:
+      result.add(alias)
+  of JsonKeyStyle.jksCamel:
+    result.add(kebabToCamel(wireName))
+    if alias.len > 0 and alias notin result:
+      result.add(alias)
+
+func projectMetas(
+    metas: openArray[KnobMeta], keyMap: Table[string, string], camel = false
+): seq[KnobMeta] =
+  if keyMap.len == 0 and not camel:
+    return @metas
+  template proj(k: string): string =
+    let base = keyMap.getOrDefault(k, k)
+    if camel:
+      kebabToCamel(base)
+    else:
+      base
+
+  var projected = newSeqOfCap[KnobMeta](metas.len)
+  for m in metas:
     var wm = m
-    if surf.canonicalToWire.hasKey(wm.name):
-      wm.name = surf.canonicalToWire.getOrDefault(wm.name)
-    if wm.parent.len > 0 and surf.canonicalToWire.hasKey(wm.parent):
-      wm.parent = surf.canonicalToWire.getOrDefault(wm.parent)
+    wm.name = proj(wm.name)
+    if wm.parent.len > 0:
+      wm.parent = proj(wm.parent)
     for i in 0 ..< wm.implies.len:
-      if surf.canonicalToWire.hasKey(wm.implies[i]):
-        wm.implies[i] = surf.canonicalToWire.getOrDefault(wm.implies[i])
+      wm.implies[i] = proj(wm.implies[i])
     for i in 0 ..< wm.requires.len:
-      if surf.canonicalToWire.hasKey(wm.requires[i]):
-        wm.requires[i] = surf.canonicalToWire.getOrDefault(wm.requires[i])
+      wm.requires[i] = proj(wm.requires[i])
     for i in 0 ..< wm.conflicts.len:
-      if surf.canonicalToWire.hasKey(wm.conflicts[i]):
-        wm.conflicts[i] = surf.canonicalToWire.getOrDefault(wm.conflicts[i])
+      wm.conflicts[i] = proj(wm.conflicts[i])
     projected.add(wm)
   return projected
+
+func renameMetas(surf: CompiledSurface): seq[KnobMeta] =
+  ## Applies explicit kebab-case `rename` mappings without JSON camelCase projection.
+  return projectMetas(surf.metas, surf.canonicalToWire, camel = false)
+
+func wireMetas*(surf: CompiledSurface): seq[KnobMeta] =
+  ## Projects `surf.metas` to wire names (camelCase on JSON-only `keys = camel` surfaces).
+  return projectMetas(surf.metas, surf.canonicalToWire, camel = surf.isCamelOnlyJson())
 
 func parseWireCodec(s: string): WireCodec {.compileTime.} =
   for v in WireCodec:
@@ -125,46 +181,66 @@ func validateSurfaceCodecs(
   if sSpec.prog.len > 0:
     doAssert sSpec.prog.strip().len > 0,
       "surface '" & sSpec.name & "' prog must not be whitespace-only"
+  if sSpec.jsonKeys != JsonKeyStyle.jksFlexible:
+    doAssert WireCodec.wcJson in codecs,
+      "surface '" & sSpec.name & "' sets jsonKeys without speaking json"
   return codecs
 
 func validateSurfaceRemovedKeys(
-    removed: openArray[KnobKeyMsgRule], allMetas: openArray[KnobMeta], surfName: string
-): HashSet[string] {.compileTime.} =
+    removed: openArray[KnobKeyMsgRule],
+    allMetas: openArray[KnobMeta],
+    canonicalToWire: Table[string, string],
+    surfName: string,
+    codecs: set[WireCodec],
+    jsonKeys: JsonKeyStyle,
+) {.compileTime.} =
+  let strictJsonOnly =
+    codecs == {WireCodec.wcJson} and jsonKeys != JsonKeyStyle.jksFlexible
   var liveKeys = initHashSet[string]()
   for m in allMetas:
-    let lowName = m.name.toLowerAscii()
-    liveKeys.incl(lowName)
-    liveKeys.incl(lowName.replace("-", ""))
-    if m.alias.len > 0:
-      liveKeys.incl(m.alias.toLowerAscii())
-      let normA = normalizeAliasKebab(m.alias)
-      liveKeys.incl(normA)
-      liveKeys.incl(normA.replace("-", ""))
-    if m.abbr.len > 0:
-      liveKeys.incl(m.abbr.toLowerAscii())
+    let effName = canonicalToWire.getOrDefault(m.name, m.name)
+    if strictJsonOnly:
+      for jk in jsonWireKeys(jsonKeys, effName, m.alias):
+        liveKeys.incl(jk)
+    else:
+      let lowName = effName.toLowerAscii()
+      liveKeys.incl(lowName)
+      liveKeys.incl(lowName.replace("-", ""))
+      if m.alias.len > 0:
+        liveKeys.incl(m.alias.toLowerAscii())
+        let normA = normalizeAliasKebab(m.alias)
+        liveKeys.incl(normA)
+        liveKeys.incl(normA.replace("-", ""))
+      if m.abbr.len > 0:
+        liveKeys.incl(m.abbr.toLowerAscii())
   var seenRemoved = initHashSet[string]()
-  var removedCollision = initHashSet[string]()
   for rem in removed:
-    doAssert rem.key.strip().len > 0,
-      "surface '" & surfName & "' removed key must not be empty"
+    doAssert rem.key.len > 0 and rem.key == rem.key.strip(),
+      "surface '" & surfName &
+        "' removed key must not be empty or padded with whitespace"
     doAssert rem.msg.strip().len > 0,
       "surface '" & surfName & "' removed message for '" & rem.key &
         "' must not be empty"
-    let low = rem.key.toLowerAscii()
-    let kebab = normalizeAliasKebab(rem.key)
-    for variant in [low, low.replace("_", "-"), kebab, kebab.replace("-", "")]:
-      doAssert variant notin liveKeys,
+    if strictJsonOnly:
+      let exact = rem.key.strip()
+      doAssert exact notin liveKeys,
         "surface '" & surfName & "' removed key collides with live knob: '" & rem.key &
           "'"
-    let dashless = kebab.replace("-", "")
-    doAssert kebab notin seenRemoved and dashless notin seenRemoved,
-      "surface '" & surfName & "' duplicate removed key: '" & rem.key & "'"
-    seenRemoved.incl(kebab)
-    seenRemoved.incl(dashless)
-    removedCollision.incl(low)
-    removedCollision.incl(kebab)
-    removedCollision.incl(dashless)
-  return removedCollision
+      doAssert exact notin seenRemoved,
+        "surface '" & surfName & "' duplicate removed key: '" & rem.key & "'"
+      seenRemoved.incl(exact)
+    else:
+      let low = rem.key.toLowerAscii()
+      let kebab = normalizeAliasKebab(rem.key)
+      for variant in [low, low.replace("_", "-"), kebab, kebab.replace("-", "")]:
+        doAssert variant notin liveKeys,
+          "surface '" & surfName & "' removed key collides with live knob: '" & rem.key &
+            "'"
+      let dashless = kebab.replace("-", "")
+      doAssert kebab notin seenRemoved and dashless notin seenRemoved,
+        "surface '" & surfName & "' duplicate removed key: '" & rem.key & "'"
+      seenRemoved.incl(kebab)
+      seenRemoved.incl(dashless)
 
 func proveSurfaceConflicts(
     panel: CompiledPanel,
@@ -234,6 +310,66 @@ func proveSurfaceConflicts(
         "unsatisfiable surface '" & surfName & "': activating '" & u &
           "' forces mutually exclusive '" & c.a & "' and '" & c.b & "'"
 
+func validateSurfaceCodecCollisions(
+    sSpec: SurfaceSpec,
+    codecs: set[WireCodec],
+    compiled: CompiledSurface,
+    enriched: Table[string, KnobMeta],
+    sMetas: openArray[KnobMeta],
+    sCanonIds: openArray[string],
+    forbiddenKeys: openArray[string],
+    canonicalToWire: Table[string, string],
+) {.compileTime.} =
+  let wMetas = renameMetas(compiled)
+  assertSchemaUnique(wMetas)
+  if WireCodec.wcEnv in codecs:
+    var seenEnv = initTable[string, tuple[ownerId, label: string]]()
+    var envEntries = newSeqOfCap[tuple[ownerId: string, meta: KnobMeta]](
+      wMetas.len + forbiddenKeys.len
+    )
+    for i, m in wMetas:
+      envEntries.add((sCanonIds[i], m))
+    for fk in forbiddenKeys:
+      if enriched.hasKey(fk):
+        envEntries.add(("forbidden:" & fk, enriched.getOrDefault(fk)))
+    for item in envEntries:
+      let m = item.meta
+      let mainEnv = m.name.toUpperAscii().replace("-", "_")
+      doAssert not seenEnv.hasKey(mainEnv) or
+        seenEnv.getOrDefault(mainEnv).ownerId == item.ownerId,
+        "surface '" & sSpec.name & "' has colliding env key '" & mainEnv & "' for '" &
+          m.name & "' and '" & seenEnv.getOrDefault(mainEnv).label & "'"
+      seenEnv[mainEnv] = (item.ownerId, m.name)
+      if m.alias.len > 0:
+        let aliasEnv = normalizeAliasKebab(m.alias).toUpperAscii().replace("-", "_")
+        doAssert not seenEnv.hasKey(aliasEnv) or
+          seenEnv.getOrDefault(aliasEnv).ownerId == item.ownerId,
+          "surface '" & sSpec.name & "' has colliding env key '" & aliasEnv & "' for '" &
+            m.name & "' and '" & seenEnv.getOrDefault(aliasEnv).label & "'"
+        seenEnv[aliasEnv] = (item.ownerId, m.name)
+  if WireCodec.wcJson in codecs:
+    var seenJson = initTable[string, tuple[ownerId, label: string]]()
+    var jsonEntries = newSeqOfCap[tuple[ownerId, wireName: string, meta: KnobMeta]](
+      sMetas.len + forbiddenKeys.len
+    )
+    for i, m in sMetas:
+      jsonEntries.add((sCanonIds[i], canonicalToWire.getOrDefault(m.name, m.name), m))
+    for fk in forbiddenKeys:
+      if enriched.hasKey(fk):
+        let fm = enriched.getOrDefault(fk)
+        jsonEntries.add(("forbidden:" & fk, fm.name, fm))
+    for item in jsonEntries:
+      for jk in jsonWireKeys(sSpec.jsonKeys, item.wireName, item.meta.alias):
+        if jk.len == 0:
+          continue
+        doAssert not seenJson.hasKey(jk) or
+          seenJson.getOrDefault(jk).ownerId == item.ownerId,
+          "surface '" & sSpec.name & "' has colliding JSON key '" & jk & "' for '" &
+            item.wireName & "' and '" & seenJson.getOrDefault(jk).label & "'"
+        seenJson[jk] = (item.ownerId, item.wireName)
+  if WireCodec.wcCli in codecs:
+    assertCliNamesAvailable(wMetas, "surface '" & sSpec.name & "'")
+
 func compileSurface*(
     panel: CompiledPanel, sSpec: SurfaceSpec
 ): CompiledSurface {.compileTime.} =
@@ -243,8 +379,6 @@ func compileSurface*(
   for em in enrichPanelMetas(panel, idx.allMetas):
     enriched[em.name] = em
   let codecs = validateSurfaceCodecs(panel, sSpec)
-  let removedCollision =
-    validateSurfaceRemovedKeys(sSpec.removed, idx.allMetas, sSpec.name)
 
   var admittedOrder, forbiddenKeys, requiredKeys: seq[string]
   var admittedSet, forbiddenSet, hiddenSet = initHashSet[string]()
@@ -423,9 +557,6 @@ func compileSurface*(
       "surface '" & sSpec.name & "' sets duplicate rename on '" & k & "'"
     doAssert not wireToCanonical.hasKey(w),
       "surface '" & sSpec.name & "' renames two knobs to '" & w & "'"
-    doAssert w notin removedCollision and w.replace("-", "") notin removedCollision,
-      "surface '" & sSpec.name & "' rename target '" & w &
-        "' collides with a removed key"
     doAssert w notin forbiddenCollision and w.replace("-", "") notin forbiddenCollision,
       "surface '" & sSpec.name & "' rename target '" & w &
         "' collides with a forbidden knob"
@@ -435,6 +566,9 @@ func compileSurface*(
     doAssert not idx.byName.hasKey(w) or canonicalToWire.hasKey(w),
       "surface '" & sSpec.name & "' rename target '" & w & "' collides with panel knob '" &
         w & "'"
+  validateSurfaceRemovedKeys(
+    sSpec.removed, idx.allMetas, canonicalToWire, sSpec.name, codecs, sSpec.jsonKeys
+  )
 
   var sMetas = newSeqOfCap[KnobMeta](admittedOrder.len)
   var sCanonIds = newSeqOfCap[string](admittedOrder.len)
@@ -443,9 +577,6 @@ func compileSurface*(
     em.hidden = em.hidden or (k in hiddenSet)
     if k in requiredKeys:
       em.required = true
-    if em.required and canonicalToWire.hasKey(k) and not requiredMsgs.hasKey(k):
-      requiredMsgs[k] =
-        "missing required knob: '" & canonicalToWire.getOrDefault(k) & "'"
     if descMap.hasKey(k):
       em.desc = descMap.getOrDefault(k)
     if defaultsMap.hasKey(k):
@@ -497,70 +628,45 @@ func compileSurface*(
     wireToCanonical: wireToCanonical,
     canonicalToWire: canonicalToWire,
     ignoreUnknownToml: sSpec.ignoreUnknownToml,
+    jsonKeys: sSpec.jsonKeys,
   )
 
-  let wMetas = wireMetas(compiled)
-  assertSchemaUnique(wMetas)
-  if WireCodec.wcEnv in codecs:
-    var seenEnv = initTable[string, tuple[ownerId, label: string]]()
-    var envEntries = newSeqOfCap[tuple[ownerId: string, meta: KnobMeta]](
-      wMetas.len + forbiddenKeys.len
-    )
-    for i, m in wMetas:
-      envEntries.add((sCanonIds[i], m))
-    for fk in forbiddenKeys:
-      if enriched.hasKey(fk):
-        envEntries.add(("forbidden:" & fk, enriched.getOrDefault(fk)))
-    for item in envEntries:
-      let m = item.meta
-      let mainEnv = m.name.toUpperAscii().replace("-", "_")
-      doAssert not seenEnv.hasKey(mainEnv) or
-        seenEnv.getOrDefault(mainEnv).ownerId == item.ownerId,
-        "surface '" & sSpec.name & "' has colliding env key '" & mainEnv & "' for '" &
-          m.name & "' and '" & seenEnv.getOrDefault(mainEnv).label & "'"
-      seenEnv[mainEnv] = (item.ownerId, m.name)
-      if m.alias.len > 0:
-        let aliasEnv = normalizeAliasKebab(m.alias).toUpperAscii().replace("-", "_")
-        doAssert not seenEnv.hasKey(aliasEnv) or
-          seenEnv.getOrDefault(aliasEnv).ownerId == item.ownerId,
-          "surface '" & sSpec.name & "' has colliding env key '" & aliasEnv & "' for '" &
-            m.name & "' and '" & seenEnv.getOrDefault(aliasEnv).label & "'"
-        seenEnv[aliasEnv] = (item.ownerId, m.name)
-  if WireCodec.wcJson in codecs:
-    var seenJson = initTable[string, tuple[ownerId, label: string]]()
-    var jsonEntries = newSeqOfCap[tuple[ownerId: string, meta: KnobMeta]](
-      wMetas.len + forbiddenKeys.len
-    )
-    for i, m in wMetas:
-      jsonEntries.add((sCanonIds[i], m))
-    for fk in forbiddenKeys:
-      if enriched.hasKey(fk):
-        jsonEntries.add(("forbidden:" & fk, enriched.getOrDefault(fk)))
-    for item in jsonEntries:
-      let m = item.meta
-      var jsonKeys = @[m.name, m.name.replace("-", "")]
-      if m.alias.len > 0:
-        jsonKeys.add(m.alias.toLowerAscii())
-        jsonKeys.add(normalizeAliasKebab(m.alias))
-      for jk in jsonKeys:
-        if jk.len == 0:
-          continue
-        doAssert not seenJson.hasKey(jk) or
-          seenJson.getOrDefault(jk).ownerId == item.ownerId,
-          "surface '" & sSpec.name & "' has colliding JSON key '" & jk & "' for '" &
-            m.name & "' and '" & seenJson.getOrDefault(jk).label & "'"
-        seenJson[jk] = (item.ownerId, m.name)
-  if WireCodec.wcCli in codecs:
-    assertCliNamesAvailable(wMetas, "surface '" & sSpec.name & "'")
+  validateSurfaceCodecCollisions(
+    sSpec, codecs, compiled, enriched, sMetas, sCanonIds, forbiddenKeys, canonicalToWire
+  )
   return compiled
 
 # --- Surface defaults & unified rejection table -------------------------------
 
-func surfaceDefaultEntries*(surf: CompiledSurface): seq[OverlayEntry] =
+func surfaceDefaultEntries(surf: CompiledSurface): seq[OverlayEntry] =
   var entries = newSeqOfCap[OverlayEntry](surf.defaults.len)
   for (k, v) in surf.defaults:
     entries.add(OverlayEntry(key: k, val: knobVal(knobRaw(v))))
   return entries
+
+proc openSurfaceSession[T](
+    panel: CompiledPanel,
+    surf: CompiledSurface,
+    initState: T,
+    invariant: KnobInvariant[T] = nil,
+    validate = false,
+    baseNotices: openArray[KnobNotice] = @[],
+    diagCamelKeys = false,
+): Result[KnobSession[T], string] =
+  return initSurfaceSession(
+    panel,
+    initState,
+    metas = surf.metas,
+    invariant = invariant,
+    validate = validate,
+    baseNotices = baseNotices,
+    surfaceDefaults = surfaceDefaultEntries(surf),
+    baseRequiredMsgs = surf.requiredMsgs,
+    baseForbiddenKeys = surf.forbiddenKeys,
+    canonicalToWire = surf.canonicalToWire,
+    jsonCamelKeys = (surf.jsonKeys == JsonKeyStyle.jksCamel),
+    diagCamelKeys = diagCamelKeys,
+  )
 
 proc initSurfaceState*[T](
     panel: CompiledPanel,
@@ -569,17 +675,13 @@ proc initSurfaceState*[T](
     invariant: KnobInvariant[T] = nil,
 ): Result[T, string] =
   ## Computes and proves stabilized surface defaults via Layer 1 `initSurfaceSession`.
-  let surfDefs = surfaceDefaultEntries(surf)
-  var sess = ?initSurfaceSession(
+  var sess = ?openSurfaceSession(
     panel,
+    surf,
     initVal,
-    metas = surf.metas,
     invariant = invariant,
     validate = true,
-    surfaceDefaults = surfDefs,
-    baseRequiredMsgs = surf.requiredMsgs,
-    baseForbiddenKeys = surf.forbiddenKeys,
-    canonicalToWire = surf.canonicalToWire,
+    diagCamelKeys = surf.isCamelOnlyJson(),
   )
   let parentOf = panelGateParentMap(panel, surf.metas)
   for (dk, _) in surf.defaults:
@@ -621,7 +723,7 @@ proc syncSurfaceDefaults*[T](
     synced.metas[i].defaultValue = actual.get()
   return synced
 
-func buildRejectedFlags*(
+func buildRejectedFlags(
     surf: CompiledSurface, allMetas: openArray[KnobMeta]
 ): tuple[flags: Table[string, string], abbrs: Table[string, string]] =
   ## Unified rejection table for both `removed` and `forbids` across CLI/env/TOML.
@@ -659,13 +761,18 @@ func buildJsonRejected(
 ): Table[string, tuple[canonical, msg: string, isRemoved: bool]] =
   var rejected = initTable[string, tuple[canonical, msg: string, isRemoved: bool]]()
   for rem in surf.removed:
-    let low = rem.key.toLowerAscii()
-    let kebab = normalizeAliasKebab(rem.key)
-    let rec = (kebab, rem.msg, true)
-    rejected[low] = rec
-    rejected[low.replace("_", "-")] = rec
-    rejected[kebab] = rec
-    rejected[kebab.replace("-", "")] = rec
+    case surf.jsonKeys
+    of JsonKeyStyle.jksFlexible:
+      let low = rem.key.toLowerAscii()
+      let kebab = normalizeAliasKebab(rem.key)
+      let rec = (kebab, rem.msg, true)
+      rejected[low] = rec
+      rejected[low.replace("_", "-")] = rec
+      rejected[kebab] = rec
+      rejected[kebab.replace("-", "")] = rec
+    of JsonKeyStyle.jksKebab, JsonKeyStyle.jksCamel:
+      let exact = rem.key.strip()
+      rejected[exact] = (exact, rem.msg, true)
   for m in allMetas:
     if m.name notin surf.forbiddenKeys:
       continue
@@ -676,17 +783,47 @@ func buildJsonRejected(
       else:
         "option not allowed on " & surf.name & ": '$key'"
     let rec = (m.name, msg, false)
-    let lowName = m.name.toLowerAscii()
-    rejected[lowName] = rec
-    rejected[lowName.replace("-", "")] = rec
-    if m.alias.len > 0:
-      rejected[m.alias.toLowerAscii()] = rec
-      let normAlias = normalizeAliasKebab(m.alias)
-      if normAlias.len > 0:
-        rejected[normAlias] = rec
+    for jk in jsonWireKeys(surf.jsonKeys, m.name, m.alias):
+      rejected[jk] = rec
   return rejected
 
+func checkWireOverlayCollisions(
+    overlays: openArray[KnobOverlay],
+    reserved: openArray[tuple[rank: KnobRank, name: string]],
+): Result[void, string] =
+  for ov in overlays:
+    if ov.name.len == 0:
+      continue
+    for res in reserved:
+      if ov.rank == res.rank and ov.name == res.name:
+        return err(
+          "caller overlay (" & $ov.rank & ", '" & ov.name &
+            "') collides with reserved wire overlay; use a distinct name or rank"
+        )
+  return ok()
+
 # --- Wire -> Named Overlays & Surface Loaders (ALL via Layer 1 `resolver`) ----
+
+proc initSurfaceSessionFromSpec*[T](
+    panel: CompiledPanel,
+    surf: CompiledSurface,
+    initState: T,
+    overlays: openArray[KnobOverlay] = [],
+    validate = true,
+    invariant: KnobInvariant[T] = nil,
+): Result[KnobSession[T], string] =
+  ## Initializes a live Layer 1 `KnobSession[T]` pre-configured with `surf`'s contract.
+  var sess = ?openSurfaceSession(
+    panel,
+    surf,
+    initState,
+    invariant = invariant,
+    validate = false,
+    diagCamelKeys = surf.isCamelOnlyJson(),
+  )
+  if overlays.len > 0 or validate:
+    ?panel.apply(sess, overlays, invariant = invariant, validate = validate)
+  return ok(sess)
 
 proc parseSurfaceCliOverlays*(
     panel: CompiledPanel,
@@ -695,6 +832,7 @@ proc parseSurfaceCliOverlays*(
     readEnv = true,
     version = "",
     ignoreUnknownToml = false,
+    extraOverlays: openArray[KnobOverlay] = [],
 ): Result[CliWireOutput, string] =
   let effVersion = if version.len > 0: version else: surf.version
   let effIgnoreToml = ignoreUnknownToml or surf.ignoreUnknownToml
@@ -702,7 +840,12 @@ proc parseSurfaceCliOverlays*(
     panel.precedence, surf.speaks, surf.envPrefixes, tomlFlag = surf.tomlVia
   )
   let (rejected, rejectedAbbrs) = buildRejectedFlags(surf, panel.allMetas)
-  let wMetas = wireMetas(surf)
+  let wMetas = renameMetas(surf)
+  let tomlCanon =
+    if surf.tomlVia.len > 0:
+      surf.wireToCanonical.getOrDefault(surf.tomlVia, surf.tomlVia)
+    else:
+      ""
   var wire = ?parseCliWireOverlays(
     wMetas,
     surf.prog,
@@ -713,11 +856,13 @@ proc parseSurfaceCliOverlays*(
     readEnv = readEnv and (WireCodec.wcEnv in surf.speaks),
     supportToml = WireCodec.wcToml in surf.speaks,
     tomlFlag = surf.tomlVia,
+    tomlCanonicalKey = tomlCanon,
     ignoreUnknownToml = effIgnoreToml,
     precedenceText = precText,
     precedence = panel.precedence,
     rejectedFlags = rejected,
     rejectedAbbrs = rejectedAbbrs,
+    extraOverlays = extraOverlays,
   )
   if surf.wireToCanonical.len > 0 and wire.kind == KnobLoadKind.klLoaded:
     for i in 0 ..< wire.overlays.len:
@@ -737,7 +882,16 @@ proc loadSurfaceCli*[T](
     validate = true,
     ignoreUnknownToml = false,
     invariant: KnobInvariant[T] = nil,
+    overlays: openArray[KnobOverlay] = [],
 ): Result[KnobLoad[T], string] =
+  var reserved: seq[tuple[rank: KnobRank, name: string]]
+  if WireCodec.wcCli in surf.speaks:
+    reserved.add((krCli, "cli"))
+  if WireCodec.wcEnv in surf.speaks:
+    reserved.add((krEnv, "env"))
+  if WireCodec.wcToml in surf.speaks:
+    reserved.add((krToml, "toml"))
+  ?checkWireOverlayCollisions(overlays, reserved)
   let wire = ?parseSurfaceCliOverlays(
     panel,
     surf,
@@ -745,6 +899,7 @@ proc loadSurfaceCli*[T](
     readEnv = readEnv,
     version = version,
     ignoreUnknownToml = ignoreUnknownToml,
+    extraOverlays = overlays,
   )
   case wire.kind
   of KnobLoadKind.klHelp:
@@ -752,43 +907,39 @@ proc loadSurfaceCli*[T](
   of KnobLoadKind.klVersion:
     return ok(KnobLoad[T](kind: KnobLoadKind.klVersion, text: wire.text))
   of KnobLoadKind.klLoaded:
-    var sess = ?initSurfaceSession(
+    var sess = ?openSurfaceSession(
       panel,
+      surf,
       initState,
-      metas = surf.metas,
       invariant = invariant,
       validate = false,
       baseNotices = wire.notices,
-      surfaceDefaults = surfaceDefaultEntries(surf),
-      baseRequiredMsgs = surf.requiredMsgs,
-      baseForbiddenKeys = surf.forbiddenKeys,
-      canonicalToWire = surf.canonicalToWire,
+      diagCamelKeys = surf.isCamelOnlyJson(),
     )
-    ?panel.apply(sess, wire.overlays, invariant = invariant, validate = validate)
+    var allOverlays = newSeqOfCap[KnobOverlay](overlays.len + wire.overlays.len)
+    allOverlays.add(overlays)
+    allOverlays.add(wire.overlays)
+    ?panel.apply(sess, allOverlays, invariant = invariant, validate = validate)
     return ok(KnobLoad[T](kind: KnobLoadKind.klLoaded, session: sess))
 
 func buildJsonKeyLookup(surf: CompiledSurface): Table[string, string] =
-  let wMetas = wireMetas(surf)
-  var lookup = initTable[string, string](max(16, wMetas.len * 3))
-  for m in wMetas:
-    let canon = surf.wireToCanonical.getOrDefault(m.name, m.name)
-    lookup[m.name] = canon
-    let dashless = m.name.replace("-", "")
-    if not lookup.hasKey(dashless):
-      lookup[dashless] = canon
-    if m.alias.len > 0:
-      let lowA = m.alias.toLowerAscii()
-      if not lookup.hasKey(lowA):
-        lookup[lowA] = canon
-      let normA = normalizeAliasKebab(m.alias)
-      if normA.len > 0 and not lookup.hasKey(normA):
-        lookup[normA] = canon
+  var lookup = initTable[string, string](max(16, surf.metas.len * 3))
+  for m in surf.metas:
+    let canon = m.name
+    let renamed = surf.canonicalToWire.getOrDefault(canon, canon)
+    for jk in jsonWireKeys(surf.jsonKeys, renamed, m.alias):
+      if not lookup.hasKey(jk):
+        lookup[jk] = canon
   return lookup
 
 proc parseSurfaceJsonOverlay*(
-    panel: CompiledPanel, surf: CompiledSurface, jsonStr: string
+    panel: CompiledPanel,
+    surf: CompiledSurface,
+    jsonStr: string,
+    rank: KnobRank = krJson,
+    name = "json",
 ): Result[KnobOverlay, string] =
-  ## Parses a flat RFC 8259 JSON object into a single named `KnobOverlay(rank: krJson, name: "json")`.
+  ## Parses a flat RFC 8259 JSON object into a named `KnobOverlay` (default `(krJson, "json")`).
   let entries = ?parseJsonFlatObject(jsonStr)
   let rejected = buildJsonRejected(surf, panel.allMetas)
   let surfLookup = buildJsonKeyLookup(surf)
@@ -800,45 +951,47 @@ proc parseSurfaceJsonOverlay*(
     firstValueErr = ""
 
   for entry in entries:
-    let lowerKey = entry.key.toLowerAscii()
-    if surfLookup.hasKey(lowerKey):
-      let cKey = surfLookup.getOrDefault(lowerKey)
+    let lookupKey =
+      if surf.jsonKeys == JsonKeyStyle.jksFlexible:
+        entry.key.toLowerAscii()
+      else:
+        entry.key
+    if surfLookup.hasKey(lookupKey):
+      let cKey = surfLookup.getOrDefault(lookupKey)
       if seen.hasKey(cKey):
-        let shownOpt = surf.canonicalToWire.getOrDefault(cKey, cKey)
+        let shownOpt = surf.jsonDisplayWireName(cKey)
         return err(
           "config option '" & shownOpt & "' was set twice, via '" &
-            seen.getOrDefault(cKey) & "' and '" & entry.key & "'"
+            sanitizeDiagKey(seen.getOrDefault(cKey)) & "' and '" &
+            sanitizeDiagKey(entry.key) & "'"
         )
       seen[cKey] = entry.key
       if entry.kind == FlatJsonKind.fjkNull:
         continue
-      if entry.kind == FlatJsonKind.fjkObject:
-        if firstValueErr.len == 0:
-          firstValueErr =
-            "invalid value for '" & entry.key &
-            "': nested JSON objects are not supported"
-        continue
       if entry.kind == FlatJsonKind.fjkBadArray:
         if firstValueErr.len == 0:
           firstValueErr =
-            "invalid value for '" & entry.key &
-            "': expected flat array of scalars (no nested objects, arrays, or null)"
+            "invalid value for '" & sanitizeDiagKey(entry.key) &
+            "': expected flat array of scalars or leaf objects (no nested arrays or null)"
         continue
       jsonEntries.add(OverlayEntry(key: cKey, val: entry.val, source: entry.key))
       continue
 
-    if rejected.hasKey(lowerKey):
-      let (cKey, msg, isRemoved) = rejected.getOrDefault(lowerKey)
+    if rejected.hasKey(lookupKey):
+      let (cKey, msg, isRemoved) = rejected.getOrDefault(lookupKey)
+      if isRemoved:
+        return err(msg.replace("$key", sanitizeDiagKey(entry.key)))
       if seen.hasKey(cKey):
-        let shownOpt = surf.canonicalToWire.getOrDefault(cKey, cKey)
+        let shownOpt = surf.jsonDisplayWireName(cKey)
         return err(
           "config option '" & shownOpt & "' was set twice, via '" &
-            seen.getOrDefault(cKey) & "' and '" & entry.key & "'"
+            sanitizeDiagKey(seen.getOrDefault(cKey)) & "' and '" &
+            sanitizeDiagKey(entry.key) & "'"
         )
       seen[cKey] = entry.key
-      if not isRemoved and entry.kind == FlatJsonKind.fjkNull:
+      if entry.kind == FlatJsonKind.fjkNull:
         continue
-      return err(msg.replace("$key", entry.key))
+      return err(msg.replace("$key", sanitizeDiagKey(entry.key)))
     if entry.key notin unknownSeen:
       unknownSeen.incl(entry.key)
       unknownKeys.add(entry.key)
@@ -847,7 +1000,7 @@ proc parseSurfaceJsonOverlay*(
     return err(sortedUnknownKeysError(unknownKeys, "unknown config fields"))
   if firstValueErr.len > 0:
     return err(firstValueErr)
-  return ok(KnobOverlay(rank: krJson, name: "json", entries: jsonEntries))
+  return ok(KnobOverlay(rank: rank, name: name, entries: jsonEntries))
 
 proc parseSurfaceJson*[T](
     panel: CompiledPanel,
@@ -856,26 +1009,25 @@ proc parseSurfaceJson*[T](
     jsonStr: string,
     validate = true,
     invariant: KnobInvariant[T] = nil,
+    overlays: openArray[KnobOverlay] = [],
 ): Result[KnobSession[T], string] =
   ## Parses a flat RFC 8259 JSON object directly into a live Layer 1 `KnobSession[T]`.
+  ?checkWireOverlayCollisions(overlays, [(krJson, "json")])
   let ov = ?parseSurfaceJsonOverlay(panel, surf, jsonStr)
-  var sess = ?initSurfaceSession(
+  var sess = ?openSurfaceSession(
     panel,
+    surf,
     initState,
-    metas = surf.metas,
     invariant = invariant,
     validate = false,
-    surfaceDefaults = surfaceDefaultEntries(surf),
-    baseRequiredMsgs = surf.requiredMsgs,
-    baseForbiddenKeys = surf.forbiddenKeys,
-    canonicalToWire = surf.canonicalToWire,
+    diagCamelKeys = (surf.jsonKeys == JsonKeyStyle.jksCamel),
   )
+  var allOverlays =
+    newSeqOfCap[KnobOverlay](overlays.len + (if ov.entries.len > 0: 1 else: 0))
+  allOverlays.add(overlays)
   if ov.entries.len > 0:
-    ?panel.apply(sess, ov, invariant = invariant, validate = validate)
-  else:
-    ?panel.apply(
-      sess, newSeq[KnobOverlay](), invariant = invariant, validate = validate
-    )
+    allOverlays.add(ov)
+  ?panel.apply(sess, allOverlays, invariant = invariant, validate = validate)
   return ok(sess)
 
 {.pop.}

@@ -90,12 +90,12 @@ LightJson err:   light mode manages peer count automatically
 Tombstone err:   legacy-key was removed; use api-token
 ```
 
-At compile time, each `surface` verifies its compiled defaults (`8080`, `9000`, and `0`) against `check node.port == 0 or node.port >= 1024` via Layer 1 `initSession`, proves `rename` collision freedom across CLI/env/TOML/JSON/`forbids`/`removed`, syncs displayed defaults automatically, and generates:
+At compile time, each `surface` verifies its compiled defaults (`8080`, `9000`, and `0`) against `check node.port == 0 or node.port >= 1024` via Layer 1 `initSession` (whenever no active `required` knob is empty), proves `rename` collision freedom across CLI/env/TOML/JSON/`forbids`/`removed`, syncs displayed defaults automatically, and generates:
 
-- **CLI / env / TOML surfaces:** `load<Surf>(...)` returning `Result[KnobLoad[State], string]` (where `klLoaded` wraps `session: KnobSession[State]` and `klHelp`/`klVersion` carry `text: string`), `parse<Surf>Overlays(...)`, `help<Surf>()` (when `cli` is spoken), `init<Surf>()`, and `metas<Surf>()`.
-- **JSON-only surfaces:** `parse<Surf>(jsonStr, validate = true)` returning `Result[KnobSession[State], string]` directly (zero dead `klHelp`/`klVersion` branches), `parse<Surf>Overlay(jsonStr)`, `init<Surf>()`, and `metas<Surf>()`.
+- **CLI / env / TOML surfaces:** `load<Surf>(..., overlays = [])` returning `Result[KnobLoad[State], string]` (where `klLoaded` wraps `session: KnobSession[State]` and `klHelp`/`klVersion` carry `text: string`), `parse<Surf>Overlays(...)`, `help<Surf>()` (when `cli` is spoken), `init<Surf>()`, `init<Surf>Session(...)`, `metas<Surf>()`, and `wireMetas<Surf>()`. Caller `overlays` also participate in rank-ordered `toml(via = ...)` path selection.
+- **JSON-only surfaces:** `parse<Surf>(jsonStr, validate = true, overlays = [])` returning `Result[KnobSession[State], string]` directly (zero dead `klHelp`/`klVersion` branches), `parse<Surf>Overlay(jsonStr, rank = krJson, name = "json")`, `init<Surf>()`, `init<Surf>Session(...)`, `metas<Surf>()`, and `wireMetas<Surf>()`. Pass `speaks json(keys = kebab)` or `speaks json(keys = camel)` to enforce strict case-sensitive JSON key spelling instead of the default `flexible` matching.
 
-Callers that want live file reloads or custom composition can call `parseOperatorCliOverlays(...)` or `parseRelayJsonOverlay(jsonStr)` directly to obtain named `KnobOverlay`s (`"cli"`, `"env"`, `"toml"`, `"json"`) and apply or retract them on any existing `KnobSession`. On renamed surfaces, runtime diagnostics (`-->`, `><`, `mandatory`, `required`, `nkGateIgnored`, and `explain()`) translate canonical knob names into that surface's wire names automatically.
+Callers that want live file reloads or custom composition can call `parseOperatorCliOverlays(...)` or `parseRelayJsonOverlay(jsonStr, rank = ..., name = ...)` directly to obtain named `KnobOverlay`s and apply or retract them on any existing `KnobSession`. Passing a caller overlay whose `(rank, name)` collides with a loader's reserved wire overlay (such as `(krJson, "json")` in `parse<Surf>`) returns an explicit error instead of silently overwriting it. On renamed surfaces, runtime diagnostics (`-->`, `><`, `mandatory`, `required`, `nkGateIgnored`, and `explain()`) translate canonical knob names into that surface's wire names automatically.
 
 ## 6.2 Compile-time proof: surfaces cannot expose orphaned gated knobs
 
@@ -125,7 +125,7 @@ The CTFE prover rejects the surface before compilation finishes:
 
 <!-- error: code/ch06/surface_gate_fails.nim -->
 ```
-fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(459, 7) `em.parent in admittedSet` surface 'MissingGateJson' admits 'tls-cert' without gate parent 'tls' [AssertionDefect]
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(590, 7) `em.parent in admittedSet` surface 'MissingGateJson' admits 'tls-cert' without gate parent 'tls' [AssertionDefect]
 ```
 
 The same admission-closure rule applies to `a ==> b` and `a --> b`: any surface admitting `a` must also admit `b` (and if `a` in `a --> b` is non-admitted but default-active, `b` must be admitted or provably always-on with no mutable admitted gate ancestor).
@@ -136,7 +136,8 @@ A Layer 2 `surface` stays a strict **1:1 projection** over panel knobs (`admits`
 
 - **`rename knob as "wire-name"`:** decouples external wire keys across surfaces (so a CLI can rename `--port` to `--listen-port` without affecting an embedded JSON contract). All collisions across CLI, env, TOML, JSON, `forbids`, and `removed` tombstones are rejected at CTFE.
 - **`describe knob: "audience help"`:** overrides per-surface help and metadata strings so CLI `--help` and library option catalogs speak to their own audiences.
-- **`toToml(state)` and `toJson(state)`:** serialize any `knobs` struct or `panel` state back into flat TOML 1.0 or flat RFC 8259 JSON for snapshots and diagnostics, formatting `Secret[T]` values as `"<redacted>"` automatically.
+- **`toToml(state)` and `toJson(state, camelKeys = false)`:** serialize any `knobs` struct or `panel` state back into flat TOML 1.0 or flat RFC 8259 JSON for snapshots and diagnostics, formatting `Secret[T]` values as `"<redacted>"` automatically (and rejecting `"<redacted>"` if fed back to a `Secret[T]` parser). On surface sessions, both project strictly admitted surface keys: `toJson(session)` projects camelCase automatically on every `speaks json(keys = camel)` surface (JSON-only or mixed, regardless of entry point), while `toToml(session)` always emits kebab-case wire keys.
+- **Typed leaf JSON objects & multi-surface JSON dispatch (`import knobs/json`):** `parseJsonFlatObject`, `peekJsonScalar`, `escapeJsonStr`, and `knobJsonObject` let custom `parseKnobScalar` hooks decode and safely format structured leaf objects (and arrays of leaf objects) on flat keys—while built-in scalar types still reject nested objects—and let FFI dispatchers peek a discriminator key across independent surfaces with zero `std/os` or `std/json`.
 
 When a higher-level product needs 1-to-N lowering (for instance, mapping a mobile `batteryProfile` enum into several kernel knobs), write a plain Nim proc that builds a Layer 1 `KnobOverlay` using `initOverlayBuilder` and `emit` (Chapter 7), which checks every target knob key, rank, type, and `Secret[T]` boundary at compile time without any separate framework layer.
 

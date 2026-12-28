@@ -75,7 +75,9 @@ tls on  -> cert source:   preset (default-certs)
 gate notices now:         0
 ```
 
-While `tls` is off, `tlsCert` stays empty in live state, `deferredVal("tls-cert")` holds the validated string, and `session.notices` reports both inert options (`KnobNoticeKind.nkGateIgnored`). Once `cli` enables `tls = true`, both deferred values land in `session.state`, keep their original `preset (default-certs)` provenance, and drop the notice count back to `0`.
+While `tls` is off, `tlsCert` stays empty in live state, `deferredVal("tls-cert")` holds the validated string, and `session.notices` reports both inert options (`KnobNoticeKind.nkGateIgnored`, with `n.rank` recording the ignored entry's rank so callers can filter user vs preset notices). Once `cli` enables `tls = true`, both deferred values land in `session.state`, keep their original `preset (default-certs)` provenance, and drop the notice count back to `0`.
+
+Every `KnobNotice` carries structured `rank` and `winnerRank` fields alongside `kind`, `key`, `reason`, and `detail` (`nkShadowed` sets `rank` to the shadowed overlay's rank and `winnerRank` to the winning rank; `nkGateIgnored` and `nkUnknownKey` set `rank` to the originating source rank).
 
 ## 5.2 List composition (`prepend`) and `mandatory` locks
 

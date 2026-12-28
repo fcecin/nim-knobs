@@ -144,10 +144,10 @@ surface Embedded(StoragePanel):
 
 <!-- error: code/ch04/forced_conflict_fails.nim -->
 ```
-fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(225, 7) `not (c.a in forced and c.b in forced)` unsatisfiable surface 'Embedded': required knobs force mutually exclusive 'ephemeral' and 'disk-mode' [AssertionDefect]
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(301, 7) `not (c.a in forced and c.b in forced)` unsatisfiable surface 'Embedded': required knobs force mutually exclusive 'ephemeral' and 'disk-mode' [AssertionDefect]
 ```
 
-Note the exact proof boundary: the four graph laws are proved globally across all forced-active paths at compile time, whereas arbitrary pure Nim `check expr: "msg"` predicates are executed at compile time on concrete default states (`knobs` struct, panel, and every surface) and on constant overlays passed to `verify<Panel>`, and enforced at runtime on every `apply` and load.
+Note the exact proof boundary: the four graph laws are proved globally across all forced-active paths at compile time, whereas arbitrary pure Nim `check expr: "msg"` predicates are executed at compile time on concrete default states (whenever no active `required` knob is empty) and on constant overlays passed to `verify<Panel>`, and enforced at runtime on every `apply` and load.
 
 ---
 

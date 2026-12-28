@@ -30,6 +30,8 @@ func toKnobScalar*(v: Seconds): KnobScalar =
 
 func parseDurationSeconds*(s: KnobScalar): Result[int64, string] =
   ## Parses non-negative seconds (`10` or `10s`) bounded against ns overflow.
+  if s.kind == KnobScalarKind.ksJsonObject:
+    return err("nested JSON objects are not supported")
   if s.kind notin {KnobScalarKind.ksRaw, KnobScalarKind.ksInt, KnobScalarKind.ksString}:
     return err("expected non-negative duration in seconds")
   var raw = s.raw.strip()
@@ -51,9 +53,10 @@ export results
 export
   types.Secret, types.secret, types.reveal, types.KnobScalarKind, types.KnobScalar,
   types.KnobVal, types.`==`, types.`$`, types.knobRaw, types.knobStr, types.knobBool,
-  types.knobInt, types.knobFloat, types.knobVal, types.knobSeq, parsers.parseBaseUInt64,
-  parsers.parseBoolValue, parsers.parseSignedValue, parsers.parseUnsignedValue,
-  parsers.parseFloatValue, parsers.parseEnumIgnoreCase, parsers.expectStringScalar,
-  parsers.parseKnobScalar, types.toKnobScalar, types.toKnobVal
+  types.knobInt, types.knobFloat, types.knobJsonObject, types.knobVal, types.knobSeq,
+  parsers.parseBaseUInt64, parsers.parseBoolValue, parsers.parseSignedValue,
+  parsers.parseUnsignedValue, parsers.parseFloatValue, parsers.parseEnumIgnoreCase,
+  parsers.expectStringScalar, parsers.parseKnobScalar, types.toKnobScalar,
+  types.toKnobVal
 
 {.pop.}

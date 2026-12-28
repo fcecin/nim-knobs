@@ -55,9 +55,18 @@ func isValidEnvPrefix*(prefix: string): bool =
       return false
   return hasAlnum
 
+const MaxUnknownKeysShown = 20
+
 func sortedUnknownKeysError*(keys: openArray[string], prefix: string): string =
-  var sortedKeys = @keys
+  var sortedKeys = newSeqOfCap[string](keys.len)
+  for k in keys:
+    sortedKeys.add(sanitizeDiagKey(k))
   sortedKeys.sort()
+  if sortedKeys.len > MaxUnknownKeysShown:
+    let hidden = sortedKeys.len - MaxUnknownKeysShown
+    return
+      prefix & ": " & sortedKeys[0 ..< MaxUnknownKeysShown].join(", ") & " (+" & $hidden &
+      " more)"
   return prefix & ": " & sortedKeys.join(", ")
 
 func buildFlagSets*(metas: openArray[KnobMeta]): FlagSets =
@@ -467,6 +476,7 @@ proc collectEnvLayers(
         key: envKey,
         reason: "unknown environment variable ignored",
         detail: envKey,
+        rank: krEnv,
       )
     )
   return ok((layers, notices))
@@ -477,36 +487,70 @@ proc resolveAndLoadToml(
     sets: FlagSets,
     rawCliVals: Table[string, SourcedVal],
     envLayers: openArray[Table[string, SourcedVal]],
+    extraOverlays: openArray[KnobOverlay],
     tomlFlag: string,
+    tomlCanonKey: string,
     ignoreUnknownToml: bool,
     rejectedFlags: Table[string, string],
 ): Result[Table[string, SourcedVal], string] =
-  var hasFile, clearedByEnv = false
+  let effCanon = if tomlCanonKey.len > 0: tomlCanonKey else: tomlFlag
+  let effectiveExtra = collapseNamedOverlays([], extraOverlays)
+  var hasFile, clearedBySource = false
   var filePath = ""
   for rank in order:
+    var foundAtRank = false
+    var rankHasPath = false
+    var rankPath = ""
+    # Within the same rank, `loadSurfaceCli` applies `extraOverlays` before wire overlays.
+    for ov in effectiveExtra:
+      if ov.rank != rank:
+        continue
+      for entry in ov.entries:
+        if entry.key == effCanon:
+          if entry.val.isSeq or entry.val.items.len != 1 or
+              entry.val.items[0].kind notin
+              {KnobScalarKind.ksRaw, KnobScalarKind.ksString}:
+            continue
+          foundAtRank = true
+          if entry.val.items[0].raw.strip().len > 0:
+            rankHasPath = true
+            rankPath = entry.val.items[0].raw
+          else:
+            rankHasPath = false
+            rankPath = ""
     case string(rank)
     of "cli":
       if rawCliVals.hasKey(tomlFlag):
-        hasFile = true
+        foundAtRank = true
+        rankHasPath = true
         let v = rawCliVals.getOrDefault(tomlFlag).val
-        if v.items.len > 0:
-          filePath = v.items[^1].raw
-        break
+        rankPath =
+          if v.items.len > 0:
+            v.items[^1].raw
+          else:
+            ""
     of "env":
       for i in countdown(envLayers.len - 1, 0):
         if envLayers[i].hasKey(tomlFlag):
+          foundAtRank = true
           let v = envLayers[i].getOrDefault(tomlFlag).val
           if v.items.len > 0 and v.items[^1].raw.strip().len > 0:
-            hasFile = true
-            filePath = v.items[^1].raw
+            rankHasPath = true
+            rankPath = v.items[^1].raw
           else:
-            clearedByEnv = true
+            rankHasPath = false
+            rankPath = ""
           break
-      if hasFile or clearedByEnv:
-        break
     else:
       discard
-  if not hasFile and not clearedByEnv:
+    if foundAtRank:
+      if rankHasPath:
+        hasFile = true
+        filePath = rankPath
+      else:
+        clearedBySource = true
+      break
+  if not hasFile and not clearedBySource:
     for m in metas:
       if m.name == tomlFlag and m.defaultValue.strip().len > 0:
         hasFile = true
@@ -544,11 +588,13 @@ proc parseCliWireOverlays*(
     readEnv = true,
     supportToml = false,
     tomlFlag = "config-file",
+    tomlCanonicalKey = "",
     ignoreUnknownToml = false,
     precedenceText = "",
     precedence: openArray[KnobRank] = @[],
     rejectedFlags: Table[string, string] = initTable[string, string](),
     rejectedAbbrs: Table[string, string] = initTable[string, string](),
+    extraOverlays: openArray[KnobOverlay] = [],
 ): Result[CliWireOutput, string] =
   ## Parses CLI, OS env, and optional TOML into named `KnobOverlay`s (`cli`, `env`, `toml`).
   let sets = buildFlagSets(metas)
@@ -589,8 +635,8 @@ proc parseCliWireOverlays*(
   let tomlVals =
     if supportToml and krToml in order:
       ?resolveAndLoadToml(
-        order, metas, sets, rawCliVals, envLayers, tomlFlag, ignoreUnknownToml,
-        rejectedFlags,
+        order, metas, sets, rawCliVals, envLayers, extraOverlays, tomlFlag,
+        tomlCanonicalKey, ignoreUnknownToml, rejectedFlags,
       )
     else:
       initTable[string, SourcedVal]()

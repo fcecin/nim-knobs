@@ -1,5 +1,5 @@
 # Package
-version = "0.0.2"
+version = "0.0.3"
 author = "Fabiana Cecin"
 description =
   "Two-layer compile-time-proved hierarchical authority, law, and constraint panels for Nim (pure Layer 1 core + optional Layer 2 CLI, environment, flat TOML, and flat JSON surfaces)."
@@ -24,6 +24,7 @@ const tests = [
   "test_readme_examples",
   "test_torture_regressions",
   "test_surfaces_and_builder",
+  "test_structured_and_testing",
 ]
 
 const examples = [

@@ -47,6 +47,34 @@ surface ReqScalarCli(ReqScalarPanel):
   speaks cli
   admits TomlCheckedConf
 
+type
+  CustomBadScalar = distinct int
+
+  BadWireStruct = object
+    a {.knob("Bad int.").}: CustomBadScalar = CustomBadScalar(1)
+    b {.knob("Bad bool.").}: CustomBadScalar = CustomBadScalar(2)
+    c {.knob("Bad float.").}: CustomBadScalar = CustomBadScalar(3)
+    d {.knob("Bad json obj.").}: CustomBadScalar = CustomBadScalar(4)
+    rawUtf8 {.knob("Invalid UTF-8 string.").}: string = "ok\xFF\xFEend"
+
+  CamelCollideStruct = object
+    first {.knob("First.", name = "a-1b").}: int = 1
+    second {.knob("Second.", name = "a1b").}: int = 2
+
+func `$`*(v: CustomBadScalar): string =
+  $int(v)
+
+func toKnobScalar*(v: CustomBadScalar): KnobScalar =
+  case int(v)
+  of 1:
+    knobInt("1, \"injected\": true")
+  of 2:
+    KnobScalar(kind: KnobScalarKind.ksBool, raw: "true, \"injected\": 1")
+  of 3:
+    knobFloat("1.0, \"injected\": 2")
+  else:
+    knobJsonObject("{unclosed \"bad")
+
 surface ReqScalarJson(ReqScalarPanel):
   speaks json
   admits TomlCheckedConf
@@ -76,7 +104,10 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       entries[40].val.items[0].raw == "18446744073709551615"
       entries[40].val.items[0].kind == KnobScalarKind.ksInt
       entries[43].kind == FlatJsonKind.fjkNull
-      entries[44].kind == FlatJsonKind.fjkObject
+      entries[44].kind == FlatJsonKind.fjkValue
+      entries[44].val.items.len == 1
+      entries[44].val.items[0].kind == KnobScalarKind.ksJsonObject
+      entries[44].val.items[0].raw == "{\"a\": [1, 2]}"
 
     let floatEntries = parseJsonFlatObject("""{"ratio": 1.5, "weights": [0.25, 2.5]}""").valueOr:
       raiseAssert error
@@ -95,7 +126,11 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       floatEntries[1].val.items[1].kind == KnobScalarKind.ksFloat
       badArrEntries[0].kind == FlatJsonKind.fjkBadArray
       badArrEntries[1].kind == FlatJsonKind.fjkBadArray
-      badArrEntries[2].kind == FlatJsonKind.fjkBadArray
+      badArrEntries[2].kind == FlatJsonKind.fjkValue
+      badArrEntries[2].val.isSeq
+      badArrEntries[2].val.items.len == 1
+      badArrEntries[2].val.items[0].kind == KnobScalarKind.ksJsonObject
+      badArrEntries[2].val.items[0].raw == "{\"k\": 1}"
 
     # Strict RFC 8259 rejects duplicate keys and enforces nested item bounds.
     check:
@@ -124,6 +159,49 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       # Distinct error messages for range overflow vs syntax error.
       "out of range" in parseSignedValue[int8]("999").errorOr("")
       "invalid signed integer" in parseSignedValue[int8]("abc").errorOr("")
+
+    # Defense-in-depth: malformed custom ksInt/ksFloat/ksBool/ksJsonObject and invalid
+    # UTF-8 bytes escape safely instead of injecting or producing unparseable output.
+    let badJson = toJson(BadWireStruct())
+    let badToml = toToml(BadWireStruct())
+    check:
+      parseJsonFlatObject(badJson).isOk()
+      parseTomlFlat(badToml).isOk()
+      "\"a\": \"1, \\\"injected\\\": true\"" in badJson
+      "\"b\": \"true, \\\"injected\\\": 1\"" in badJson
+      "\"c\": \"1.0, \\\"injected\\\": 2\"" in badJson
+      "\"d\": \"{unclosed \\\"bad\"" in badJson
+      "\"raw-utf8\": \"ok\\uFFFD\\uFFFDend\"" in badJson
+      "a = \"1, \\\"injected\\\": true\"" in badToml
+      "b = \"true, \\\"injected\\\": 1\"" in badToml
+      "raw-utf8 = \"ok\\uFFFD\\uFFFDend\"" in badToml
+
+    # Unknown TOML keys escape control characters cleanly.
+    let badTomlKey = CodecConf.parseToml("\"\\u001b[2J\\nFAKE\" = 1")
+    check:
+      badTomlKey.isErr()
+      "\n" notin badTomlKey.error()
+      "\x1b" notin badTomlKey.error()
+      "\\x1B[2J\\x0AFAKE" in badTomlKey.error()
+
+    # `camelKeys = true` avoids duplicate JSON keys when two kebab keys collapse.
+    let collideJson = toJson(CamelCollideStruct(), camelKeys = true)
+    let collideParsed = parseJsonFlatObject(collideJson)
+    check:
+      collideParsed.isOk()
+      collideParsed.get().len == 2
+
+    # `sortedUnknownKeysError` escapes control chars and bounds huge key lists.
+    var manyUnknown: seq[string]
+    for i in 0 ..< 25:
+      manyUnknown.add("k" & align($i, 2, '0'))
+    manyUnknown.add("bad\nkey\x1b[2J")
+    let unkErr = sortedUnknownKeysError(manyUnknown, "unknown config fields")
+    check:
+      "\n" notin unkErr
+      "\x1b" notin unkErr
+      "bad\\x0Akey\\x1B[2J" in unkErr
+      "(+6 more)" in unkErr
 
   test "pure-Nim flat TOML supports flat 1.0 subset, rejects non-flat/inf/nan/dates/oversized":
     const Q3 = "\"\"\""
@@ -346,7 +424,11 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       "\"nodekey\": \"<redacted>\"" in dumpedJson
       "port = 9090" in dumpedToml
       "\"port\": 9090" in dumpedJson
-    let rtToml = CodecConf.parseToml(dumpedToml).valueOr:
+    # Redacted `<redacted>` dumps cannot silently reload as a valid secret.
+    check CodecConf.parseToml(dumpedToml).isErr()
+    let unredactedToml =
+      dumpedToml.replace("nodekey = \"<redacted>\"", "nodekey = \"reloaded\"")
+    let rtToml = CodecConf.parseToml(unredactedToml).valueOr:
       raiseAssert error
     check:
       rtToml.port == 9090'u16
@@ -355,6 +437,7 @@ suite "wire codecs (strict RFC 8259 JSON, pure-Nim TOML, POSIX CLI/Env, floats, 
       rtToml.ratio == 0.75
       rtToml.flagA
       rtToml.items == @["a", "b\"c"]
+      rtToml.nodekey.reveal() == "reloaded"
     let rtJsonEntries = parseJsonFlatObject(dumpedJson).valueOr:
       raiseAssert error
     check rtJsonEntries.len > 0

@@ -559,7 +559,8 @@ proc parseTomlToValues*(
       elif ignoreUnknown:
         continue
       else:
-        return err("unknown option in TOML config file: '" & rawKey & "'")
+        return
+          err("unknown option in TOML config file: '" & sanitizeDiagKey(rawKey) & "'")
     if tomlFlag.len > 0 and canonical == tomlFlag:
       return err(tomlFlag & " cannot be set inside a TOML config file")
     if values.hasKey(canonical):
@@ -737,39 +738,113 @@ proc loadToml*[T](
 func escapeTomlStr(s: string): string =
   var res = newStringOfCap(s.len + 2)
   res.add('"')
-  for ch in s:
-    case ch
-    of '"':
-      res.add("\\\"")
-    of '\\':
-      res.add("\\\\")
-    of '\b':
-      res.add("\\b")
-    of '\f':
-      res.add("\\f")
-    of '\n':
-      res.add("\\n")
-    of '\r':
-      res.add("\\r")
-    of '\t':
-      res.add("\\t")
-    else:
-      if ord(ch) < 0x20 or ord(ch) == 0x7F:
-        res.add("\\u00" & toHex(ord(ch), 2))
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if byte(ch) <= 0x7F'u8:
+      case ch
+      of '"':
+        res.add("\\\"")
+      of '\\':
+        res.add("\\\\")
+      of '\b':
+        res.add("\\b")
+      of '\f':
+        res.add("\\f")
+      of '\n':
+        res.add("\\n")
+      of '\r':
+        res.add("\\r")
+      of '\t':
+        res.add("\\t")
       else:
-        res.add(ch)
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+          res.add("\\u00" & toHex(ord(ch), 2))
+        else:
+          res.add(ch)
+      i.inc()
+    else:
+      let step = utf8SeqLen(s, i)
+      if step == 0:
+        res.add("\\uFFFD")
+        i.inc()
+      else:
+        res.add(s[i ..< i + step])
+        i.inc(step)
   res.add('"')
   return res
 
+func isValidDecimalTomlInt(raw: string): bool =
+  if raw.len == 0:
+    return false
+  var i = 0
+  if raw[0] in {'+', '-'}:
+    i = 1
+    if i >= raw.len:
+      return false
+  if raw[i] == '0':
+    return i + 1 == raw.len
+  if raw[i] notin {'1' .. '9'}:
+    return false
+  while i < raw.len:
+    if raw[i] notin {'0' .. '9'}:
+      return false
+    i.inc()
+  return true
+
+func isValidDecimalTomlFloat(raw: string): bool =
+  if raw.len == 0:
+    return false
+  var i = 0
+  if raw[0] in {'+', '-'}:
+    i = 1
+    if i >= raw.len:
+      return false
+  if raw[i] == '0':
+    i.inc()
+  elif raw[i] in {'1' .. '9'}:
+    while i < raw.len and raw[i] in {'0' .. '9'}:
+      i.inc()
+  else:
+    return false
+  var sawFracOrExp = false
+  if i < raw.len and raw[i] == '.':
+    sawFracOrExp = true
+    i.inc()
+    let fracStart = i
+    while i < raw.len and raw[i] in {'0' .. '9'}:
+      i.inc()
+    if i == fracStart:
+      return false
+  if i < raw.len and raw[i] in {'e', 'E'}:
+    sawFracOrExp = true
+    i.inc()
+    if i < raw.len and raw[i] in {'+', '-'}:
+      i.inc()
+    let expStart = i
+    while i < raw.len and raw[i] in {'0' .. '9'}:
+      i.inc()
+    if i == expStart:
+      return false
+  return i == raw.len and sawFracOrExp
+
 func formatTomlScalar(s: KnobScalar): string =
   case s.kind
-  of KnobScalarKind.ksBool, KnobScalarKind.ksInt:
-    return s.raw
+  of KnobScalarKind.ksBool:
+    if s.raw == "true" or s.raw == "false":
+      return s.raw
+    return escapeTomlStr(s.raw)
+  of KnobScalarKind.ksInt:
+    if isValidDecimalTomlInt(s.raw):
+      return s.raw
+    return escapeTomlStr(s.raw)
   of KnobScalarKind.ksFloat:
     if isNonFiniteFloatScalar(s):
       return ""
-    return s.raw
-  of KnobScalarKind.ksRaw, KnobScalarKind.ksString:
+    if isValidDecimalTomlInt(s.raw) or isValidDecimalTomlFloat(s.raw):
+      return s.raw
+    return escapeTomlStr(s.raw)
+  of KnobScalarKind.ksRaw, KnobScalarKind.ksString, KnobScalarKind.ksJsonObject:
     return escapeTomlStr(s.raw)
 
 func formatTomlFields(fields: openArray[WireField]): string =

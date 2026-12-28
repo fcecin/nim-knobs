@@ -34,6 +34,7 @@ type
     ksBool
     ksInt
     ksFloat
+    ksJsonObject
 
   KnobScalar* = object
     kind*: KnobScalarKind
@@ -55,6 +56,8 @@ type
     key*: string
     reason*: string
     detail*: string
+    rank*: KnobRank
+    winnerRank*: KnobRank
 
   OverlayEntry* = object
     key*: string
@@ -141,7 +144,82 @@ type
     groups*: seq[KnobGroupEntry]
     allMetas*: seq[KnobMeta]
 
-const krDefault* = KnobRank("default")
+const
+  krDefault* = KnobRank("default")
+  MaxDiagKeyBytes* = 128
+
+func utf8SeqLen*(s: string, i: int): int =
+  ## Strict RFC 3629 UTF-8 sequence length at `s[i]`, or `0` if invalid.
+  if i < 0 or i >= s.len:
+    return 0
+  let b0 = byte(s[i])
+  if b0 <= 0x7F'u8:
+    return 1
+  if b0 in 0xC2'u8 .. 0xDF'u8:
+    if i + 1 < s.len and byte(s[i + 1]) in 0x80'u8 .. 0xBF'u8:
+      return 2
+    return 0
+  if b0 == 0xE0'u8:
+    if i + 2 < s.len and byte(s[i + 1]) in 0xA0'u8 .. 0xBF'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8:
+      return 3
+    return 0
+  if b0 in 0xE1'u8 .. 0xEC'u8 or b0 in 0xEE'u8 .. 0xEF'u8:
+    if i + 2 < s.len and byte(s[i + 1]) in 0x80'u8 .. 0xBF'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8:
+      return 3
+    return 0
+  if b0 == 0xED'u8:
+    if i + 2 < s.len and byte(s[i + 1]) in 0x80'u8 .. 0x9F'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8:
+      return 3
+    return 0
+  if b0 == 0xF0'u8:
+    if i + 3 < s.len and byte(s[i + 1]) in 0x90'u8 .. 0xBF'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8 and byte(s[i + 3]) in 0x80'u8 .. 0xBF'u8:
+      return 4
+    return 0
+  if b0 in 0xF1'u8 .. 0xF3'u8:
+    if i + 3 < s.len and byte(s[i + 1]) in 0x80'u8 .. 0xBF'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8 and byte(s[i + 3]) in 0x80'u8 .. 0xBF'u8:
+      return 4
+    return 0
+  if b0 == 0xF4'u8:
+    if i + 3 < s.len and byte(s[i + 1]) in 0x80'u8 .. 0x8F'u8 and
+        byte(s[i + 2]) in 0x80'u8 .. 0xBF'u8 and byte(s[i + 3]) in 0x80'u8 .. 0xBF'u8:
+      return 4
+    return 0
+  return 0
+
+func sanitizeDiagKey*(key: string): string =
+  ## Escapes ASCII control characters and bounds length for diagnostic key echoes.
+  let limit = min(key.len, MaxDiagKeyBytes)
+  var res = newStringOfCap(limit)
+  for i in 0 ..< limit:
+    let ch = key[i]
+    if ord(ch) < 0x20 or ord(ch) == 0x7F:
+      res.add("\\x" & toHex(ord(ch), 2))
+    else:
+      res.add(ch)
+  if key.len > MaxDiagKeyBytes:
+    res.add("...")
+  return res
+
+func collapseNamedOverlays*(base, additions: openArray[KnobOverlay]): seq[KnobOverlay] =
+  ## Appends `additions` onto `base`, replacing any prior overlay matching `(rank, name)`.
+  var res = @base
+  for ov in additions:
+    var replacedIdx = -1
+    if ov.name.len > 0:
+      for i in 0 ..< res.len:
+        if string(res[i].rank) == string(ov.rank) and res[i].name == ov.name:
+          replacedIdx = i
+          break
+    if replacedIdx >= 0:
+      res[replacedIdx] = ov
+    else:
+      res.add(ov)
+  return res
 
 func secret*[T](v: T): Secret[T] =
   return Secret[T](raw: v)
@@ -302,6 +380,9 @@ func knobInt*(rawDigits: string): KnobScalar =
 func knobFloat*(rawFloat: string): KnobScalar =
   return KnobScalar(kind: KnobScalarKind.ksFloat, raw: rawFloat)
 
+func knobJsonObject*(rawJson: string): KnobScalar =
+  return KnobScalar(kind: KnobScalarKind.ksJsonObject, raw: rawJson)
+
 func knobVal*(s: KnobScalar): KnobVal =
   return KnobVal(isSeq: false, items: @[s])
 
@@ -366,6 +447,19 @@ func camelToKebab*(s: string): string =
       ):
         res.add('-')
       res.add(toLowerAscii(ch))
+    else:
+      res.add(ch)
+  return res
+
+func kebabToCamel*(s: string): string =
+  var res = newStringOfCap(s.len)
+  var upperNext = false
+  for ch in s:
+    if ch == '-' or ch == '_':
+      upperNext = res.len > 0
+    elif upperNext:
+      res.add(toUpperAscii(ch))
+      upperNext = false
     else:
       res.add(ch)
   return res

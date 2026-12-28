@@ -350,7 +350,9 @@ func fieldsDiffer*[U](a, b: U): bool =
   elif compiles(a != b):
     return a != b
   else:
-    when compiles($a):
+    when isSecretKnobType[U]():
+      return true
+    elif compiles($a):
       return optionDefaultStr(a) != optionDefaultStr(b)
     else:
       return true
@@ -710,7 +712,7 @@ proc validateKnobValRaw*[T](
     step(default(Inner), pfx)
 
   template onLeaf(fv: typed, name: string) =
-    var tmp: typeof(fv)
+    var tmp = fv
     ?assignField(tmp, shown, val)
     return ok(true)
 
@@ -767,7 +769,8 @@ proc compareTwoKnobValsRaw*[T](
     step(default(Inner), pfx)
 
   template onLeaf(fv: typed, name: string) =
-    var curTyped, ovTyped: typeof(fv)
+    var curTyped = fv
+    var ovTyped = fv
     ?assignField(curTyped, canonicalKey, curVal)
     ?assignField(ovTyped, shown, ovVal)
     return ok(makeTypedProbe(curTyped, ovTyped))
@@ -838,9 +841,9 @@ proc probeLiveKnobValRaw*[T](
     elif fval.hasCustomPragma(knob):
       const info = fval.getCustomPragmaVal(knob)
       if canonicalKey == optNameFor(prefix, fname, info.name):
-        var ovTyped: typeof(fval)
+        var ovTyped = fval
         ?assignField(ovTyped, shown, ovVal)
-        var curTyped: typeof(fval)
+        var curTyped = fval
         if hasCurOverride and assignField(curTyped, canonicalKey, curOverrideVal).isOk():
           return ok(makeTypedProbe(curTyped, ovTyped))
         return ok(makeTypedProbe(fval, ovTyped))

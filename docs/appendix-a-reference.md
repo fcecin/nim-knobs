@@ -6,9 +6,11 @@
 
 | Import | Contents | External / Stdlib Scope |
 | --- | --- | --- |
-| `import knobs/core` | Pure Layer 1 DSLs, resolver, CTFE prover, and checked overlay builder (`knobs` macro, `panel` macro, `compilePanel`, `PanelSpec`, `KnobEdge`, `KnobRequiresRule`, `KnobConflictRule`, `KnobSession`, `KnobRank`, `krDefault`, `rank`, `outranks`, `Secret`, `secret`, `reveal`, `$`, `==`, `hash`, `KnobOverlay`, `OverlayEntry`, `knobEntry`, `OverlayBuilder`, `initOverlayBuilder`, `emit`, `finish`, `diffOverlay`, `toKnobScalar`, `toKnobVal`, `KnobInvariant`, `KnobNotice`, `KnobNoticeKind`, `KnobProvenance`, `KnobMeta`, `CompiledPanel`, `KnobScalar`, `KnobScalarKind`, `KnobVal`, `{.knob.}`, `{.knobGroup.}`, `{.knobOptGroup.}`, `parseKnobScalar`, `schemaMetas`, `formatKnobs`, `diff`, `readKnobStr`, `initSession`, `apply`, `retract`, `retractMany`, `verify`, `state`, `provenance`, `notices`, `overlays`, `source`, `explain`, `deferredVal`, `updatePriv`, `results`, `Table` accessors). | Zero `std/os`, zero `std/net`, zero wire codecs, zero surface types. |
+| `import knobs/core` | Pure Layer 1 DSLs, resolver, CTFE prover, and checked overlay builder (`knobs` macro, `panel` macro, `compilePanel`, `PanelSpec`, `KnobEdge`, `KnobRequiresRule`, `KnobConflictRule`, `KnobSession`, `KnobRank`, `krDefault`, `rank`, `outranks`, `Secret`, `secret`, `reveal`, `$`, `==`, `hash`, `KnobOverlay`, `OverlayEntry`, `knobEntry`, `OverlayBuilder`, `initOverlayBuilder`, `emit`, `finish`, `diffOverlay`, `toKnobScalar`, `toKnobVal`, `KnobInvariant`, `KnobNotice`, `KnobNoticeKind`, `KnobProvenance`, `KnobMeta`, `CompiledPanel`, `KnobScalar`, `KnobScalarKind`, `KnobVal`, `{.knob.}`, `{.knobGroup.}`, `{.knobOptGroup.}`, `parseKnobScalar`, `schemaMetas`, `formatKnobs`, `diff`, `fieldsDiffer`, `readKnobStr`, `initSession`, `apply`, `retract`, `retractMany`, `verify`, `state`, `provenance`, `notices`, `overlays`, `source`, `explain`, `deferredVal`, `updatePriv`, `results`, `Table` accessors). | Zero `std/os`, zero `std/net`, zero wire codecs, zero surface types. |
 | `import knobs` | Re-exports all of `knobs/core` plus `KnobLoadKind`, `CliWireOutput`, `krCli`, `krEnv`, `krToml`, `krJson`, `KnobLoad`, `$`, `surface` macro, `loadToml`, `parseToml`, `toToml`, `toJson`. | Layer 1 + CLI/Env/TOML/JSON wire adapters. Zero `std/net`, zero `std/json`, zero `std/parsejson`. |
-| `import knobs/scalars` | Opt-in `Seconds` duration type, `MaxDurationSeconds`, `Secret[T]`, `secret`, `reveal`, `results`, `<`, `<=`, `==`, `$`, `parseKnobScalar`, and custom parser helpers (`KnobScalar`, `KnobScalarKind`, `KnobVal`, `knobRaw`, `knobStr`, `knobBool`, `knobInt`, `knobFloat`, `knobVal`, `knobSeq`, `parseBaseUInt64`, `parseBoolValue`, `parseSignedValue`, `parseUnsignedValue`, `parseFloatValue`, `parseDurationSeconds`, `parseEnumIgnoreCase`, `expectStringScalar`, `toKnobScalar`, `toKnobVal`). | Pure Layer 1 (zero `std/os`, zero `std/net`, zero wire codecs). |
+| `import knobs/scalars` | Opt-in `Seconds` duration type, `MaxDurationSeconds`, `Secret[T]`, `secret`, `reveal`, `results`, `<`, `<=`, `==`, `$`, `parseKnobScalar`, and custom parser helpers (`KnobScalar`, `KnobScalarKind`, `KnobVal`, `knobRaw`, `knobStr`, `knobBool`, `knobInt`, `knobFloat`, `knobJsonObject`, `knobVal`, `knobSeq`, `parseBaseUInt64`, `parseBoolValue`, `parseSignedValue`, `parseUnsignedValue`, `parseFloatValue`, `parseDurationSeconds`, `parseEnumIgnoreCase`, `expectStringScalar`, `toKnobScalar`, `toKnobVal`). | Pure Layer 1 (zero `std/os`, zero `std/net`, zero wire codecs). |
+| `import knobs/json` | Pure-Nim strict RFC 8259 flat JSON helpers (`FlatJsonKind`, `FlatJsonEntry`, `parseJsonFlatObject`, `peekJsonScalar`, `escapeJsonStr`, `toJson`, `knobJsonObject`, `kebabToCamel`, `MaxJsonBytes`, `MaxJsonEntries`, `MaxJsonArrayItems`, `MaxJsonTotalItems`, `MaxJsonNesting`). | Zero `std/os`, zero `std/net`, zero `std/json`, zero `std/parsejson`. |
+| `import knobs/testing` | Opt-in testing helpers (`fieldsDiffer`, `knobSamples`, `KnobEffectReport`, `auditKnobEffects`, `verifyKnobEffects`, `results`). | Pure Layer 1 (zero `std/os`, zero `std/net`, zero wire codecs). |
 | `import knobs/net` | Re-exports `IpAddress`, `Port`, `parseIpAddress`, `==`, `$`, plus `parseKnobScalar` and `toKnobScalar` overloads for `IpAddress` and `Port`. | Isolates `std/net`. |
 
 ## A.2 `knobs` Struct DSL (Layer 1 — `knobs/core`)
@@ -43,8 +45,8 @@ Generated for every `knobs` struct:
 Direct Layer 2 TOML & JSON helpers on any `knobs` struct (via `import knobs`):
 - `ConfName.loadToml(path, ignoreUnknown = false, tomlFlag = "")` / `ConfName().loadToml(...)` -> `Result[ConfName, string]`
 - `ConfName.parseToml(content, ignoreUnknown = false, tomlFlag = "")` / `ConfName().parseToml(...)` -> `Result[ConfName, string]`
-- `toToml(obj)` / `toToml(session)` -> redacted flat TOML 1.0 string (`session` overloads project admitted keys and surface `rename`s)
-- `toJson(obj)` / `toJson(session)` -> redacted flat RFC 8259 JSON string (`session` overloads project admitted keys and surface `rename`s)
+- `toToml(obj)` / `toToml(session)` -> redacted flat TOML 1.0 string (`session` overloads project strictly admitted surface keys with kebab `rename`s)
+- `toJson(obj, camelKeys = false)` / `toJson(session, camelKeys = false)` -> redacted flat RFC 8259 JSON string (`session` overloads project strictly admitted surface keys, surface `rename`s, and camelCase automatically on every `keys = camel` surface)
 
 ## A.3 `panel` DSL (Layer 1 — `knobs/core`)
 
@@ -77,7 +79,7 @@ Session operations (`session.apply`, `session.retract`, `session.retractMany`, p
 surface SurfaceName(PanelOrKnobs): # target may be a `panel` (incl. `mod.Panel`), `(RawPanel, RawState)`, or `knobs` struct
   prog "bin-name"                  # for cli surfaces
   version "1.0.0"
-  speaks cli, env("PFX", "PFX2"), toml(via = configFile) # or `speaks json`
+  speaks cli, env("PFX", "PFX2"), toml(via = configFile) # or `speaks json` / `json(keys = flexible|kebab|camel)`
   admits ConfA, knobB              # defaults to `*` on standalone `knobs` structs
   forbids knobC: "$key forbidden"  # explicit rejection message
   requires knobD: "msg"            # surface-specific required knob
@@ -90,10 +92,12 @@ surface SurfaceName(PanelOrKnobs): # target may be a `panel` (incl. `mod.Panel`)
 
 Generated per-surface symbols:
 - `init<Surface>*()`: initialized surface state with compiled defaults applied
+- `init<Surface>Session*(overlays = [], validate = true, invariant = nil)`: initialized `Result[KnobSession[State], string]` carrying this surface's `defaults`, `requires`, admitted key set, and wire-name mappings (`forbids` is enforced at wire ingress; programmatic overlays on unadmitted keys appear in `explain()` but are excluded from `toJson`/`toToml`)
 - `metas<Surface>*()`: canonical `seq[KnobMeta]` admitted on this surface
-- When speaking `cli`, `env`, or `toml`: `load<Surface>*(args = ..., readEnv = true, version = ..., validate = true, invariant = nil): Result[KnobLoad[State], string]` and `parse<Surface>Overlays*(...): Result[CliWireOutput, string]`
+- `wireMetas<Surface>*()`: wire-projected `seq[KnobMeta]` applying `rename` (and camelCase projection on JSON-only `keys = camel` surfaces)
+- When speaking `cli`, `env`, or `toml`: `load<Surface>*(args = ..., readEnv = true, version = ..., validate = true, invariant = nil, overlays = []): Result[KnobLoad[State], string]` and `parse<Surface>Overlays*(...): Result[CliWireOutput, string]`
 - When speaking `cli`: `help<Surface>*(version = ...): string`
-- When speaking `json`: `parse<Surface>*(jsonStr, validate = true, invariant = nil): Result[KnobSession[State], string]` and `parse<Surface>Overlay*(jsonStr): Result[KnobOverlay, string]`
+- When speaking `json`: `parse<Surface>*(jsonStr, validate = true, invariant = nil, overlays = []): Result[KnobSession[State], string]` and `parse<Surface>Overlay*(jsonStr, rank = krJson, name = "json"): Result[KnobOverlay, string]`
 
 ## A.5 Layer 1 Session, Overlay & Builder API
 
@@ -105,12 +109,13 @@ Generated per-surface symbols:
 - `session.state` -> read-only `lent T` live resolved state
 - `session.provenance` -> read-only `lent KnobProvenance` map (`key -> KnobRank`)
 - `session.overlays` -> `seq[KnobOverlay]` active replay ledger copy (with `Secret[T]` payloads redacted)
-- `session.notices` -> read-only `lent seq[KnobNotice]` (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey`)
+- `session.notices` -> read-only `lent seq[KnobNotice]` (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey`, with structured `rank` and `winnerRank`)
 - `session.updatePriv(proc(st: var T) {.gcsafe, raises: [].} = ...)` -> `Result[void, string]` (re-validates invariants and rolls back on failure)
 - `session.source(key)` -> provenance label (e.g. `"orgPolicy (corp-sec)"`, `"cli (--port)"`, `"default"`)
 - `session.explain()` -> formatted ledger (`Secret[T]` fields render as `<redacted>`)
 - `session.deferredVal(key)` -> `Opt[KnobVal]` parked behind a closed gate (redacted for `Secret[T]`)
 - `diff(stateA, stateB)` -> canonical knob names differing between two states
+- `fieldsDiffer(valA, valB)` -> structural inequality check (`NaN == NaN`, `Secret[T]`, `Opt`, `seq`, `object`, `case object`; trusts user `==` first and falls back to `!=` on `ref` pointers)
 - `diffOverlay(rank, cur, base, name = "")` -> overlay containing knobs differing between `cur` and `base`
 
 ---

@@ -281,11 +281,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.nimble/bin/nph
-          key: nph-2cacf6cc-nim-2.2.6-v1
+          key: nph-2cacf6cc-nim-2.2.6-v2
       - name: Install nph formatter
         if: steps.cache-nph.outputs.cache-hit != 'true'
         shell: bash
-        run: nimble install -y --useSystemNim "https://github.com/arnetheduck/nph@#2cacf6cc28116e4046e0b67a13545af5c4e756bd"
+        run: |
+          nimble install -y --useSystemNim "https://github.com/arnetheduck/nph@#2cacf6cc28116e4046e0b67a13545af5c4e756bd"
+          cp -L "$HOME/.nimble/bin/nph" "$HOME/.nimble/bin/nph.bin"
+          mv -f "$HOME/.nimble/bin/nph.bin" "$HOME/.nimble/bin/nph"
       - name: Check formatting with nph
         shell: bash
         run: nph --check knobs.nim knobs/ examples/ tests/ docs/tools/
@@ -295,7 +298,7 @@ jobs:
           set -euo pipefail
           for os in linux windows macosx; do
             for mm in orc arc refc; do
-              for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/net.nim; do
+              for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/json.nim knobs/testing.nim knobs/net.nim; do
                 echo "=== nim check $m (--os:$os --mm:$mm) ==="
                 nim check --os:$os --mm:$mm --threads:on --hints:off \
                   --warning:UnusedImport:on --warningAsError:UnusedImport:on "$m"
@@ -311,14 +314,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf build/purity_e01 build/purity_e04 build/purity_scalars build/purity_l2
+          rm -rf build/purity_e01 build/purity_e04 build/purity_scalars build/purity_testing build/purity_json build/purity_l2
           nim c --compileOnly --mm:orc --threads:on --hints:off \
             --nimcache:build/purity_e01 examples/e01_policy_panel.nim
           nim c --compileOnly --mm:orc --threads:on --hints:off \
             --nimcache:build/purity_e04 examples/e04_pure_core.nim
           nim c --compileOnly --mm:orc --threads:on --hints:off \
             --nimcache:build/purity_scalars knobs/scalars.nim
-          for dir in build/purity_e01 build/purity_e04 build/purity_scalars; do
+          nim c --compileOnly --mm:orc --threads:on --hints:off \
+            --nimcache:build/purity_testing knobs/testing.nim
+          for dir in build/purity_e01 build/purity_e04 build/purity_scalars build/purity_testing; do
             if ! compgen -G "$dir/*.c" > /dev/null; then
               echo "No generated C files found in $dir"
               exit 1
@@ -330,6 +335,18 @@ jobs:
               exit 1
             fi
           done
+          nim c --compileOnly --mm:orc --threads:on --hints:off \
+            --nimcache:build/purity_json knobs/json.nim
+          if ! compgen -G "build/purity_json/*.c" > /dev/null; then
+            echo "No generated C files found in build/purity_json"
+            exit 1
+          fi
+          jfiles="$(ls -1 build/purity_json/*.c)"
+          if grep -qE '@p(std@s)?(os|cmdline|envvars|net|json|parsejson)\.nim\.c' <<< "$jfiles"; then
+            echo "knobs/json purity violated:"
+            echo "$jfiles"
+            exit 1
+          fi
           nim c --compileOnly --mm:orc --threads:on --hints:off \
             --nimcache:build/purity_l2 examples/e02_multi_surface.nim
           if ! compgen -G "build/purity_l2/*.c" > /dev/null; then
@@ -347,7 +364,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/apidocs
-          for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/net.nim; do
+          for m in knobs.nim knobs/core.nim knobs/scalars.nim knobs/json.nim knobs/testing.nim knobs/net.nim; do
             echo "=== nim doc $m ==="
             nim doc --hints:off --warningAsError:BrokenLink:on --outdir:build/apidocs "$m"
           done

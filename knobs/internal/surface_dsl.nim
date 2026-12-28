@@ -93,6 +93,26 @@ proc parseSpeaksItem(
           sSpec.ignoreUnknownToml = true
         else:
           error("unknown option in `toml(...)`", a)
+    elif codec == "json":
+      for i in 1 ..< item.len:
+        let a = item[i]
+        if a.kind == nnkExprEqExpr and a[0].eqIdent("keys"):
+          if a[1].kind in {nnkIdent, nnkStrLit, nnkRStrLit}:
+            case a[1].strVal
+            of "flexible":
+              sSpec.jsonKeys = JsonKeyStyle.jksFlexible
+            of "kebab":
+              sSpec.jsonKeys = JsonKeyStyle.jksKebab
+            of "camel":
+              sSpec.jsonKeys = JsonKeyStyle.jksCamel
+            else:
+              error("expected `flexible`, `kebab`, or `camel` for `keys`", a[1])
+          else:
+            error("expected `flexible`, `kebab`, or `camel` for `keys`", a[1])
+        else:
+          error(
+            "unknown option in `json(...)` (expected `keys = flexible|kebab|camel`)", a
+          )
     else:
       error("unexpected arguments on wire codec '" & codec & "'", item)
   else:
@@ -181,6 +201,7 @@ proc emitSurfaceBody(
     symCompileSurf = bindSym"compileSurface"
     symSyncSurf = bindSym"syncSurfaceDefaults"
     symInitSurfState = bindSym"initSurfaceState"
+    symInitSurfSess = bindSym"initSurfaceSessionFromSpec"
     symParseSurfCliOv = bindSym"parseSurfaceCliOverlays"
     symLoadSurfCli = bindSym"loadSurfaceCli"
     symBuildHelp = bindSym"buildHelpText"
@@ -194,6 +215,8 @@ proc emitSurfaceBody(
     symKnobSession = bindSym"KnobSession"
     symCliWireOut = bindSym"CliWireOutput"
     symKnobOverlay = bindSym"KnobOverlay"
+    symKnobRank = bindSym"KnobRank"
+    symKrJson = bindSym"krJson"
     symKnobMeta = bindSym"KnobMeta"
     symKnobInvariant = bindSym"KnobInvariant"
     symResult = bindSym"Result"
@@ -201,7 +224,9 @@ proc emitSurfaceBody(
     sName = surfIdent.strVal
     surfConst = genSym(nskConst, sName & "Surface")
     initProc = ident("init" & sName)
+    initSessProc = ident("init" & sName & "Session")
     metasProc = ident("metas" & sName)
+    wireMetasProc = ident("wireMetas" & sName)
     sSpecLit = newLit(sSpec)
 
   var outStmts = newStmtList()
@@ -216,8 +241,25 @@ proc emitSurfaceBody(
           `symInitSurfState`(`panelExpr`, `stateExpr`(), `surfConst`)
         )
 
+      proc `initSessProc`*(
+          overlays: openArray[`symKnobOverlay`] = [],
+          validate = true,
+          invariant: `symKnobInvariant`[`stateExpr`] = nil,
+      ): `symResult`[`symKnobSession`[`stateExpr`], string] =
+        return `symInitSurfSess`(
+          `panelExpr`,
+          `surfConst`,
+          `stateExpr`(),
+          overlays = overlays,
+          validate = validate,
+          invariant = invariant,
+        )
+
       func `metasProc`*(): seq[`symKnobMeta`] =
         return `surfConst`.metas
+
+      func `wireMetasProc`*(): seq[`symKnobMeta`] =
+        return `symWireMetas`(`surfConst`)
   )
 
   if "cli" in sSpec.speaks or "env" in sSpec.speaks or "toml" in sSpec.speaks:
@@ -240,6 +282,7 @@ proc emitSurfaceBody(
             version = `verExpr`,
             validate = true,
             invariant: `symKnobInvariant`[`stateExpr`] = nil,
+            overlays: openArray[`symKnobOverlay`] = [],
         ): `symResult`[`symKnobLoad`[`stateExpr`], string] =
           return `symLoadSurfCli`(
             `panelExpr`,
@@ -250,6 +293,7 @@ proc emitSurfaceBody(
             version = version,
             validate = validate,
             invariant = invariant,
+            overlays = overlays,
           )
 
     )
@@ -281,13 +325,18 @@ proc emitSurfaceBody(
     let parseOvProc = ident("parse" & sName & "Overlay")
     outStmts.add(
       quote do:
-        proc `parseOvProc`*(jsonStr: string): `symResult`[`symKnobOverlay`, string] =
-          return `symParseSurfJsonOv`(`panelExpr`, `surfConst`, jsonStr)
+        proc `parseOvProc`*(
+            jsonStr: string, rank: `symKnobRank` = `symKrJson`, name = "json"
+        ): `symResult`[`symKnobOverlay`, string] =
+          return `symParseSurfJsonOv`(
+            `panelExpr`, `surfConst`, jsonStr, rank = rank, name = name
+          )
 
         proc `parseProc`*(
             jsonStr: string,
             validate = true,
             invariant: `symKnobInvariant`[`stateExpr`] = nil,
+            overlays: openArray[`symKnobOverlay`] = [],
         ): `symResult`[`symKnobSession`[`stateExpr`], string] =
           return `symParseSurfJson`(
             `panelExpr`,
@@ -296,6 +345,7 @@ proc emitSurfaceBody(
             jsonStr,
             validate = validate,
             invariant = invariant,
+            overlays = overlays,
           )
 
     )

@@ -50,7 +50,7 @@ Walk through every piece introduced in `standalone_server.nim`:
 - **`knobs ServerConf:`**: declares a pure data struct with fields, defaults, metadata (`abbr`, `alias`, `hidden`, `required`), and type-bound `check` invariants—with zero CLI or OS coupling.
 - **`surface ServerCli(ServerConf):`**: attaches a Layer 2 wire surface (`prog`, `version`, `speaks cli, env("MYSERVER"), toml(via = configFile)`) directly onto `ServerConf`, generating `loadServerCli(...)`, `parseServerCliOverlays(...)`, `helpServerCli()`, `initServerCli()`, and `metasServerCli()`—all running through Layer 1 `KnobSession` with `cli > env > toml > default` precedence. Library code never calls `quit()`, so your `main` decides how to handle `klHelp` / `klVersion` or errors.
 - **Field syntax**: `fieldName Type, "help text", [default = expr], [abbr = "x"], [alias = "..."], [hidden], [required]`. CamelCase field names (`minPeers`, `configFile`) automatically map to canonical kebab-case wire keys (`min-peers`, `config-file`) and uppercase snake-case env variables (`MYSERVER_MIN_PEERS`). Short options (`abbr`) are case-sensitive POSIX single characters, so `-p` and `-P` can coexist.
-- **`Seconds`**: parses human duration strings (`30s`) or raw integer seconds into `Seconds` (`distinct int64`, defined in `knobs/scalars`).
+- **`Seconds`**: parses duration strings with an `s` suffix (`30s`) or raw integer seconds into `Seconds` (`distinct int64`, defined in `knobs/scalars`).
 - **`Secret[T]` and `required`**: `required` rejects a load if no authority supplies a non-empty value; wrapping a field in `Secret[string]` (from `knobs/core`) masks its value as `<redacted>` in `$`, `explain()`, `overlays()`, `deferredVal()`, `toToml()`, `toJson()`, notices, and `--help` defaults, exposing the raw value only via `.reveal()`.
 - **`check expr: "msg"`**: attaches a pure Nim invariant directly to the `ServerConf` type via `{.knobCheck.}`.
 
@@ -69,7 +69,7 @@ Notice `summary:` at the bottom: `token` rendered as `<redacted>` automatically 
 
 ## 2.2 Struct `check` invariants run at compile time on defaults
 
-Because `check` clauses bind directly to the struct type via `{.knobCheck.}`, they are not merely runtime assertions. When a `knobs` struct has no empty `required` fields (or joins a `panel`), the compiler executes every struct and panel `check` against the compiled default state inside `static:`. (When a `knobs` struct declares a `required` field whose default is empty, struct-level `check` runs once overlays supply the required value rather than failing on the empty zero struct.)
+Because `check` clauses bind directly to the struct type via `{.knobCheck.}`, they are not merely runtime assertions. When a `knobs` struct, `panel`, or `surface` has no empty `required` fields, the compiler executes every `check` against the compiled default state inside `static:`. (When any active `required` field has an empty default, `check` defers until overlays supply the required value rather than failing on the empty zero struct.)
 
 Here is a `knobs` struct whose own defaults contradict its `check` rule (`minWorkers = 16`, `maxWorkers = 4`):
 

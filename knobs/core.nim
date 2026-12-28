@@ -25,7 +25,9 @@ export
 
 export parsers.parseKnobScalar
 
-export reflect.schemaMetas, reflect.formatKnobs, reflect.diff, reflect.readKnobStr
+export
+  reflect.schemaMetas, reflect.formatKnobs, reflect.diff, reflect.fieldsDiffer,
+  reflect.readKnobStr
 
 export prover.compilePanel
 

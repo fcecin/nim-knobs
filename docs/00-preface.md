@@ -10,8 +10,8 @@ Parsing is the easy part. Production configuration breaks one layer higher, wher
 
 `nim-knobs` addresses those three problems in two layers:
 
-- **Layer 1 (`import knobs/core`):** A pure hierarchical authority, law, and constraint resolver (`KnobSession[T]`), compile-time graph prover (`compilePanel`), CTFE-checked `OverlayBuilder` (`emit`), and the `knobs` and `panel` DSL macros. It imports zero `std/os`, zero `std/net`, zero wire codecs, and zero surface types.
-- **Layer 2 (`import knobs`):** The top-level `surface Name(PanelOrKnobs):` macro plus flat TOML/JSON helpers (`loadToml`, `parseToml`, `toToml`, `toJson`) that project CLI flags, OS environment variables, flat TOML 1.0, and flat streaming JSON into named `KnobOverlay`s fed into the same Layer 1 resolver.
+- **Layer 1 (`import knobs/core`):** A pure hierarchical authority, law, and constraint resolver (`KnobSession[T]`), compile-time graph prover (`compilePanel`), CTFE-checked `OverlayBuilder` (`emit`), and the `knobs` and `panel` DSL macros, alongside opt-in pure Layer 1 `knobs/scalars` and `knobs/testing`. It imports zero `std/os`, zero `std/net`, zero wire codecs, and zero surface types.
+- **Layer 2 (`import knobs`):** The top-level `surface Name(PanelOrKnobs):` macro plus flat TOML/JSON helpers (`loadToml`, `parseToml`, `toToml`, `toJson`, and opt-in OS-free `knobs/json`) that project CLI flags, OS environment variables, flat TOML 1.0, and flat streaming JSON into named `KnobOverlay`s fed into the same Layer 1 resolver.
 
 ## How to read this book
 

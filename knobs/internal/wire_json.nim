@@ -21,7 +21,6 @@ type
   FlatJsonKind* {.pure.} = enum
     fjkValue
     fjkNull
-    fjkObject
     fjkBadArray
 
   FlatJsonEntry* = tuple[key: string, kind: FlatJsonKind, val: KnobVal]
@@ -31,48 +30,10 @@ func isValidUtf8Strict*(s: string): bool =
   ## (U+D800..U+DFFF), truncated sequences, and code points above U+10FFFF.
   var i = 0
   while i < s.len:
-    let b0 = byte(s[i])
-    if b0 <= 0x7F'u8:
-      i.inc()
-    elif b0 in 0xC2'u8 .. 0xDF'u8:
-      if i + 1 >= s.len or byte(s[i + 1]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(2)
-    elif b0 == 0xE0'u8:
-      if i + 2 >= s.len or byte(s[i + 1]) notin 0xA0'u8 .. 0xBF'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(3)
-    elif b0 in 0xE1'u8 .. 0xEC'u8 or b0 in 0xEE'u8 .. 0xEF'u8:
-      if i + 2 >= s.len or byte(s[i + 1]) notin 0x80'u8 .. 0xBF'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(3)
-    elif b0 == 0xED'u8:
-      if i + 2 >= s.len or byte(s[i + 1]) notin 0x80'u8 .. 0x9F'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(3)
-    elif b0 == 0xF0'u8:
-      if i + 3 >= s.len or byte(s[i + 1]) notin 0x90'u8 .. 0xBF'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8 or
-          byte(s[i + 3]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(4)
-    elif b0 in 0xF1'u8 .. 0xF3'u8:
-      if i + 3 >= s.len or byte(s[i + 1]) notin 0x80'u8 .. 0xBF'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8 or
-          byte(s[i + 3]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(4)
-    elif b0 == 0xF4'u8:
-      if i + 3 >= s.len or byte(s[i + 1]) notin 0x80'u8 .. 0x8F'u8 or
-          byte(s[i + 2]) notin 0x80'u8 .. 0xBF'u8 or
-          byte(s[i + 3]) notin 0x80'u8 .. 0xBF'u8:
-        return false
-      i.inc(4)
-    else:
+    let step = utf8SeqLen(s, i)
+    if step == 0:
       return false
+    i.inc(step)
   return true
 
 type JsonCursor = object
@@ -82,7 +43,7 @@ type JsonCursor = object
 func atEnd(c: JsonCursor): bool {.inline.} =
   return c.pos >= c.src.len
 
-proc skipWs(c: var JsonCursor) =
+func skipWs(c: var JsonCursor) =
   while c.pos < c.src.len and c.src[c.pos] in {' ', '\t', '\r', '\n'}:
     c.pos.inc()
 
@@ -105,7 +66,7 @@ func parseHex4(s: string, pos: int): Result[uint32, string] =
     acc = (acc shl 4) or d
   return ok(acc)
 
-proc parseJsonString(c: var JsonCursor): Result[string, string] =
+func parseJsonString(c: var JsonCursor): Result[string, string] =
   if c.atEnd() or c.src[c.pos] != '"':
     return err("expected JSON string")
   c.pos.inc()
@@ -164,7 +125,7 @@ proc parseJsonString(c: var JsonCursor): Result[string, string] =
       c.pos.inc()
   return err("unterminated JSON string")
 
-proc parseJsonNumber(c: var JsonCursor): Result[KnobScalar, string] =
+func parseJsonNumber(c: var JsonCursor): Result[KnobScalar, string] =
   let start = c.pos
   if c.pos < c.src.len and c.src[c.pos] == '-':
     c.pos.inc()
@@ -206,7 +167,7 @@ proc parseJsonNumber(c: var JsonCursor): Result[KnobScalar, string] =
     return ok(knobFloat(raw))
   return ok(knobInt(raw))
 
-proc parseJsonKeyword(c: var JsonCursor, kw: string): bool =
+func parseJsonKeyword(c: var JsonCursor, kw: string): bool =
   if c.pos + kw.len > c.src.len:
     return false
   for i in 0 ..< kw.len:
@@ -215,7 +176,7 @@ proc parseJsonKeyword(c: var JsonCursor, kw: string): bool =
   c.pos.inc(kw.len)
   return true
 
-proc skipJsonValue(
+func skipJsonValue(
     c: var JsonCursor, remainingItems: var int, depth = 0
 ): Result[void, string] =
   if depth > MaxJsonNesting:
@@ -327,7 +288,10 @@ proc readJsonScalar(c: var JsonCursor): Result[KnobScalar, string] =
     return err("expected scalar value inside JSON array")
 
 proc readFlatJsonArray(
-    c: var JsonCursor, remainingItems: var int, maxItems = MaxJsonArrayItems
+    c: var JsonCursor,
+    remainingItems: var int,
+    maxItems = MaxJsonArrayItems,
+    allowObjects = false,
 ): Result[tuple[kind: FlatJsonKind, val: KnobVal], string] =
   c.pos.inc()
   c.skipWs()
@@ -347,9 +311,13 @@ proc readFlatJsonArray(
     if count >= maxItems:
       return err("JSON array exceeds maximum element limit")
     count.inc()
-    if isBad or c.src[c.pos] in {'{', '[', 'n'}:
+    if isBad or c.src[c.pos] in {'[', 'n'} or (not allowObjects and c.src[c.pos] == '{'):
       isBad = true
       ?c.skipJsonValue(remainingItems, depth = 1)
+    elif c.src[c.pos] == '{':
+      let startPos = c.pos
+      ?c.skipJsonValue(remainingItems, depth = 1)
+      items.add(knobJsonObject(c.src[startPos ..< c.pos]))
     else:
       if remainingItems <= 0:
         return err("input exceeds maximum item limit")
@@ -449,13 +417,18 @@ proc parseJsonFlatObject*(
       remainingItems.dec()
       entries.add((key, FlatJsonKind.fjkNull, KnobVal()))
     of '{':
+      let startPos = c.pos
       let skipRes = c.skipJsonValue(remainingItems, depth = 0)
       if skipRes.isErr():
         return err("invalid JSON: " & skipRes.error())
-      entries.add((key, FlatJsonKind.fjkObject, KnobVal()))
+      entries.add(
+        (key, FlatJsonKind.fjkValue, knobVal(knobJsonObject(c.src[startPos ..< c.pos])))
+      )
     of '[':
       let arr = c.readFlatJsonArray(
-        remainingItems, maxItems = min(MaxJsonArrayItems, remainingItems)
+        remainingItems,
+        maxItems = min(MaxJsonArrayItems, remainingItems),
+        allowObjects = true,
       ).valueOr:
         return err("invalid JSON array: " & error)
       entries.add((key, arr.kind, arr.val))
@@ -486,79 +459,182 @@ proc parseJsonFlatObject*(
     return err("invalid JSON: unexpected trailing tokens")
   return ok(entries)
 
+proc peekJsonScalar*(
+    jsonStr: string,
+    keys: openArray[string],
+    caseInsensitive = true,
+    maxBytes = MaxJsonBytes,
+    maxEntries = MaxJsonEntries,
+    maxTotalItems = MaxJsonTotalItems,
+): Result[Opt[KnobScalar], string] =
+  ## Peeks a single top-level JSON scalar (or leaf object) by candidate key names.
+  ## Validates the full JSON object strictly; returns `Opt.none` if absent or `null`.
+  let entries = ?parseJsonFlatObject(
+    jsonStr, maxBytes = maxBytes, maxEntries = maxEntries, maxTotalItems = maxTotalItems
+  )
+  var matched = false
+  var matchedKey = ""
+  var matchedEntry: FlatJsonEntry
+  for entry in entries:
+    var hit = false
+    for k in keys:
+      if (caseInsensitive and cmpIgnoreCase(entry.key, k) == 0) or
+          (not caseInsensitive and entry.key == k):
+        hit = true
+        break
+    if not hit:
+      continue
+    if matched:
+      return err("conflicting JSON keys: '" & matchedKey & "' and '" & entry.key & "'")
+    matched = true
+    matchedKey = entry.key
+    matchedEntry = entry
+  if not matched or matchedEntry.kind == FlatJsonKind.fjkNull:
+    return ok(Opt.none(KnobScalar))
+  if matchedEntry.kind == FlatJsonKind.fjkBadArray or matchedEntry.val.isSeq or
+      matchedEntry.val.items.len != 1:
+    return err("expected scalar JSON value for '" & matchedEntry.key & "'")
+  return ok(Opt.some(matchedEntry.val.items[0]))
+
+func isValidJsonObject(raw: string): bool =
+  if raw.len < 2 or raw.len > MaxJsonBytes or not isValidUtf8Strict(raw):
+    return false
+  var c = JsonCursor(src: raw, pos: 0)
+  c.skipWs()
+  if c.atEnd() or c.src[c.pos] != '{':
+    return false
+  var rem = MaxJsonTotalItems
+  if c.skipJsonValue(rem, depth = 0).isErr():
+    return false
+  c.skipWs()
+  return c.atEnd()
+
+func isValidJsonNumber(raw: string, requireInt: bool): bool =
+  if raw.len == 0:
+    return false
+  var c = JsonCursor(src: raw, pos: 0)
+  let parsed = c.parseJsonNumber()
+  if parsed.isErr() or not c.atEnd():
+    return false
+  if requireInt:
+    return parsed.get().kind == KnobScalarKind.ksInt
+  return true
+
 # --- Redacted RFC 8259 flat JSON serializer (`toJson`) ------------------------
 
-func escapeJsonStr(s: string): string =
+func escapeJsonStr*(s: string): string =
+  ## Escapes and quotes `s` as an RFC 8259 JSON string literal, replacing invalid UTF-8 with `\uFFFD`.
   var res = newStringOfCap(s.len + 2)
   res.add('"')
-  for ch in s:
-    case ch
-    of '"':
-      res.add("\\\"")
-    of '\\':
-      res.add("\\\\")
-    of '\b':
-      res.add("\\b")
-    of '\f':
-      res.add("\\f")
-    of '\n':
-      res.add("\\n")
-    of '\r':
-      res.add("\\r")
-    of '\t':
-      res.add("\\t")
-    else:
-      if ord(ch) < 0x20:
-        res.add("\\u00" & toHex(ord(ch), 2))
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if byte(ch) <= 0x7F'u8:
+      case ch
+      of '"':
+        res.add("\\\"")
+      of '\\':
+        res.add("\\\\")
+      of '\b':
+        res.add("\\b")
+      of '\f':
+        res.add("\\f")
+      of '\n':
+        res.add("\\n")
+      of '\r':
+        res.add("\\r")
+      of '\t':
+        res.add("\\t")
       else:
-        res.add(ch)
+        if ord(ch) < 0x20:
+          res.add("\\u00" & toHex(ord(ch), 2))
+        else:
+          res.add(ch)
+      i.inc()
+    else:
+      let step = utf8SeqLen(s, i)
+      if step == 0:
+        res.add("\\uFFFD")
+        i.inc()
+      else:
+        res.add(s[i ..< i + step])
+        i.inc(step)
   res.add('"')
   return res
 
 func formatJsonScalar(s: KnobScalar): string =
   case s.kind
-  of KnobScalarKind.ksBool, KnobScalarKind.ksInt:
-    return s.raw
+  of KnobScalarKind.ksBool:
+    if s.raw == "true" or s.raw == "false":
+      return s.raw
+    return escapeJsonStr(s.raw)
+  of KnobScalarKind.ksInt:
+    if isValidJsonNumber(s.raw, requireInt = true):
+      return s.raw
+    return escapeJsonStr(s.raw)
   of KnobScalarKind.ksFloat:
     if isNonFiniteFloatScalar(s):
       return "null"
-    return s.raw
+    if isValidJsonNumber(s.raw, requireInt = false):
+      return s.raw
+    return escapeJsonStr(s.raw)
+  of KnobScalarKind.ksJsonObject:
+    if isValidJsonObject(s.raw):
+      return s.raw.strip()
+    return escapeJsonStr(s.raw)
   of KnobScalarKind.ksRaw, KnobScalarKind.ksString:
     return escapeJsonStr(s.raw)
 
-func formatJsonFields(fields: openArray[WireField]): string =
+func formatJsonFields(fields: openArray[WireField], camelKeys = false): string =
+  var camelCollisions = initHashSet[string]()
+  if camelKeys:
+    var seenCamel = initHashSet[string]()
+    for f in fields:
+      let ck = kebabToCamel(f.key)
+      if ck in seenCamel:
+        camelCollisions.incl(ck)
+      else:
+        seenCamel.incl(ck)
   var parts = newSeqOfCap[string](fields.len)
   for f in fields:
+    let wireKey =
+      if camelKeys:
+        let ck = kebabToCamel(f.key)
+        if ck in camelCollisions: f.key else: ck
+      else:
+        f.key
     case f.kind
     of WireFieldKind.wfkNone, WireFieldKind.wfkNonFinite:
-      parts.add(escapeJsonStr(f.key) & ": null")
+      parts.add(escapeJsonStr(wireKey) & ": null")
     of WireFieldKind.wfkSecretEmptySeq:
-      parts.add(escapeJsonStr(f.key) & ": []")
+      parts.add(escapeJsonStr(wireKey) & ": []")
     of WireFieldKind.wfkSecret:
-      parts.add(escapeJsonStr(f.key) & ": " & escapeJsonStr(f.val.items[0].raw))
+      parts.add(escapeJsonStr(wireKey) & ": " & escapeJsonStr(f.val.items[0].raw))
     of WireFieldKind.wfkValue:
       if f.val.isSeq:
         var elems = newSeqOfCap[string](f.val.items.len)
         for item in f.val.items:
           if not isNonFiniteFloatScalar(item):
             elems.add(formatJsonScalar(item))
-        parts.add(escapeJsonStr(f.key) & ": [" & elems.join(", ") & "]")
+        parts.add(escapeJsonStr(wireKey) & ": [" & elems.join(", ") & "]")
       elif f.val.items.len > 0:
-        parts.add(escapeJsonStr(f.key) & ": " & formatJsonScalar(f.val.items[0]))
+        parts.add(escapeJsonStr(wireKey) & ": " & formatJsonScalar(f.val.items[0]))
       else:
-        parts.add(escapeJsonStr(f.key) & ": null")
+        parts.add(escapeJsonStr(wireKey) & ": null")
   if parts.len == 0:
     return "{}"
   return "{\n  " & parts.join(",\n  ") & "\n}"
 
-func toJson*[T](obj: T): string =
+func toJson*[T](obj: T, camelKeys = false): string =
   ## Serializes a struct or panel state to flat RFC 8259 JSON with redacted secrets.
   var fields: seq[WireField]
   collectWireFields(obj, fields)
-  return formatJsonFields(fields)
+  return formatJsonFields(fields, camelKeys = camelKeys)
 
-func toJson*[T](s: KnobSession[T]): string =
+func toJson*[T](s: KnobSession[T], camelKeys = false): string =
   ## Serializes a `KnobSession[T]` state to flat RFC 8259 JSON with redacted secrets.
-  return formatJsonFields(collectSessionWireFields(s))
+  return formatJsonFields(
+    collectSessionWireFields(s), camelKeys = camelKeys or sessionJsonCamelKeys(s)
+  )
 
 {.pop.}
