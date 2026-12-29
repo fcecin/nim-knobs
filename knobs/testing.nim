@@ -558,7 +558,7 @@ proc auditKnobEffects*[State, Target](
     if k notin metaSet:
       return err("sampleOverrides references unknown knob: '" & k & "'")
 
-  let parentOf = panelGateParentMap(panel, metas)
+  let parentOf = baseSession.sessionGateParentMap()
   let (baselines, seedForOpen, openSess, openChanged) = ?buildAuditBaselines(
     panel, baseSession, parentOf, metaSet, probeRank, setupOverlays, lower
   )

@@ -89,7 +89,7 @@ A **`mandatory = true`** flag on an entry asserts that the **final resolved live
 
 - **Scalar `mandatory`:** If a strictly *lower* rank disagrees with a higher rank's `mandatory` entry, the higher rank already wins cleanly and records an automatic `KnobNotice(kind: nkShadowed)`. If a *higher* rank or a later *same-rank* overlay tries to change a `mandatory` scalar to a different value, `apply` rejects the entire batch atomically with `mandatoryMsg`.
 - **`prepend` `mandatory`:** Because every overlay's items compose into the final list (with no silent deduplication), marking a `prepend` list `mandatory = true` asserts that the final resolved list equals that exact list—rejecting any extra items from higher, same, or lower ranks while allowing empty `@[]` no-op entries.
-- **Closed gate over `mandatory`:** Closing a gate (`tls = false`) while a gated child carries `mandatory = true` also fails atomically.
+- **Closed gate over `mandatory`:** Closing a gate (`tls = false`) while a gated child carries `mandatory = true` also fails atomically (except a boolean locked to `false` whose live typed value is already `false`, or inside a closed `optGroup`).
 
 <!-- listing: code/ch05/prepend_and_mandatory.nim -->
 ```nim

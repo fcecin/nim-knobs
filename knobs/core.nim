@@ -18,10 +18,10 @@ export
   types.knob, types.knobGroup, types.knobOptGroup, types.Secret, types.secret,
   types.reveal, types.KnobRank, types.krDefault, types.`$`, types.`==`, types.hash,
   types.KnobProvenance, types.KnobOverlay, types.OverlayEntry, types.KnobInvariant,
-  types.KnobNotice, types.KnobNoticeKind, types.KnobMeta, types.KnobEdge,
-  types.KnobRequiresRule, types.KnobConflictRule, types.PanelSpec, types.CompiledPanel,
-  types.KnobScalar, types.KnobScalarKind, types.KnobVal, types.toKnobScalar,
-  types.toKnobVal, types.knobEntry
+  types.KnobNotice, types.KnobNoticeKind, types.KnobLawKind, types.DeclaredKnobLaw,
+  types.KnobMeta, types.KnobEdge, types.KnobRequiresRule, types.KnobConflictRule,
+  types.PanelSpec, types.CompiledPanel, types.KnobScalar, types.KnobScalarKind,
+  types.KnobVal, types.toKnobScalar, types.toKnobVal, types.knobEntry
 
 export parsers.parseKnobScalar
 

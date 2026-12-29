@@ -11,7 +11,7 @@ Configuration usually breaks when multiple authorities (CLI flags, env vars, con
 
 `nim-knobs` splits cleanly into two layers backed by one resolution engine:
 
-- **Layer 1 (`import knobs/core`):** pure `knobs` and `panel` DSL macros (or raw `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas + `compilePanel`), open ranked precedence (`a > b > c > default`), four compile-time-checked graph laws (`==>`, `-->`, `?>`, `><`), Nim `check` invariants (`KnobInvariant[T]`), list `prepend`, `mandatory` locks, `Secret[T]` redaction, compile-time-checked `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), replaceable/retractable named overlays (`apply`, `retract`, `retractMany`), transactional `updatePriv`, structured `KnobNotice` diagnostics (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey` with `rank`/`winnerRank`), CTFE `verify`, `diff`, `fieldsDiffer`, `diffOverlay`, `outranks`, and `source()`/`explain()`. Pure Layer 1 has no OS, network, wire-codec, or surface imports.
+- **Layer 1 (`import knobs/core`):** pure `knobs` and `panel` DSL macros (or raw `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas + `compilePanel`), open ranked precedence (`a > b > c > default`), four compile-time-checked graph laws (`==>`, `-->`, `?>`, `><` — attachable either directly on `knobs` as reusable schema-bound domain laws or on `panel`), Nim `check` invariants (`KnobInvariant[T]`), list `prepend` (on `panel`), `mandatory` locks, `Secret[T]` redaction, compile-time-checked `OverlayBuilder` (`initOverlayBuilder`/`emit`/`finish`), replaceable/retractable named overlays (`apply`, `retract`, `retractMany`), transactional `updatePriv`, structured `KnobNotice` diagnostics (`nkShadowed`, `nkGateIgnored`, `nkUnknownKey` with `rank`/`winnerRank`), CTFE `verify`, `diff`, `fieldsDiffer`, `diffOverlay`, `outranks`, and `source()`/`explain()`. Pure Layer 1 has no OS, network, wire-codec, or surface imports.
 - **Layer 2 (`import knobs`):** top-level `surface Name(PanelOrKnobs):` macro projecting a `panel` or standalone `knobs` struct onto CLI flags, OS environment prefixes, flat TOML 1.0, and strict flat RFC 8259 JSON (`speaks json` / `json(keys = flexible|kebab|camel)`, `admits`, `forbids`, `requires`, `removed`, `hidden`, `defaults`, `rename`, `describe`), emitting `init<Surf>Session`, `wireMetas<Surf>`, `overlays` composition on `load<Surf>`/`parse<Surf>`, plus `loadToml`, `parseToml`, `toToml`, and `toJson` (with optional `camelKeys = true`).
 - **Opt-in extensions:** `import knobs/scalars` (`Seconds` and custom scalar parser helpers), `import knobs/json` (`parseJsonFlatObject`, `peekJsonScalar`, `knobJsonObject`, `escapeJsonStr`, `toJson` for typed leaf JSON objects and multi-surface JSON dispatch), `import knobs/testing` (bounded automatic effect-coverage probing via `verifyKnobEffects` / `auditKnobEffects`), and `import knobs/net` (`IpAddress` / `Port`).
 
@@ -131,7 +131,7 @@ let jsonSess = parseEmbeddedJson(js) # Result[KnobSession[ServicePanelState], st
 
 ## Standalone single-app CLI (`surface` over a `knobs` struct)
 
-For a single binary with zero `panel` ceremony, point `surface` directly at a `knobs` struct (backed by the same Layer 1 resolver underneath):
+For a single binary with zero `panel` ceremony, point `surface` directly at a `knobs` struct (backed by the same Layer 1 resolver underneath — including any schema-bound `laws:` declared directly on `knobs`, which also travel automatically across isolated `panel`s, nested `group`/`optGroup`s, and standalone `parseToml`/`loadToml`):
 
 ```nim
 import knobs, knobs/[net, scalars]
@@ -164,16 +164,16 @@ Existing domain structs can stay plain Nim objects and be annotated in place wit
 
 ## Laws & compile-time proofs
 
-Both `-->` and `><` share one unified definition of an active knob: behind a disabled gate a knob is inert; booleans are active when `true`; strings, `Opt`, and `seq` are active when non-empty; numeric/enum/distinct scalar knobs are active when provenanced (or explicitly seeded by a surface `defaults` rule).
+Both `-->` and `><` share one unified definition of an active knob: behind a disabled gate a knob is inert; booleans are active when `true`; strings are active when non-whitespace; `Opt[T]` is active when `isSome()` with a non-empty/true inner value (`Opt.some("")` and `Opt.some(false)` are inactive); `seq[T]` is active when any element is non-empty (so `@[" "]` is inactive while `@[false]` is active); numeric/enum/non-sentinel distinct scalar knobs are active when provenanced (or explicitly seeded by a surface `defaults` rule).
 
 | Law | Meaning | Proved at compile time (`static:`) |
 | --- | --- | --- |
-| `a ==> b` | Enabling `a` activates `b` (and `b`'s gate ancestors) with `a`'s rank | Both sides `bool`; acyclic alone & with `?>`; gated child cannot imply its own gate ancestor; every surface admitting `a` admits `b` |
+| `a ==> b` | Enabling `a` activates `b` (and `b`'s gate ancestors) with `a`'s rank | Both sides `bool`; acyclic alone & with `?>`; gated child cannot imply its own gate ancestor; every surface admitting `a` admits `b` (and a reachable default-true `a` must be admitted) |
 | `a --> b` | Active `a` requires active `b` (any knob type; mutual pairs `tlsCert --> tlsKey; tlsKey --> tlsCert` and `parent ?> child; parent --> child` are supported) | No self-requires (`a --> a`); cannot contradict a soft gate (`child --> ancestor`); every surface admitting `a` admits `b` (and non-admitted default-active `a` requires `b` to be admitted or provably always-on) |
-| `a ?> b` | `a` gates `b`; when `a` is off, `b` is validated, deferred (replayed if a later overlay opens `a`), and emits `nkGateIgnored` in `notices` for all non-default ranks; closing a gate cannot suppress a `mandatory` child | Parent is `bool`; acyclic; surface admitting `b` admits `a` |
+| `a ?> b` | `a` gates `b`; when `a` is off, `b` is validated, deferred (replayed if a later overlay opens `a`), and emits `nkGateIgnored` in `notices` for non-default ranks (except explicit `false` booleans and empty lists); closing a gate cannot suppress a `mandatory` child (except a boolean locked to `false` whose live typed value is already `false`, or inside a closed `optGroup`) | Parent is `bool`; acyclic; multiple parents on one child must form one chain; surface admitting `b` admits `a` |
 | `a >< b` | `a` and `b` are mutually exclusive (respects active gates) | No self-conflict; forced-active closure over `==>`/`-->`/`?>`, required knobs, gated required children, and irrevocable or non-admitted defaults across both zero-surface and surfaced panels |
 | `check expr: "msg"` | Native Nim value/range/cross-knob invariant (type-bound on `knobs` structs so selective imports, type aliases, and nested groups compose automatically) | Executed on struct, panel, and surface defaults at CTFE whenever no active `required` knob is empty; always enforced at runtime once required values are supplied |
-| `prepend {k}` | Composes `seq` lists across overlays in precedence order (and application order within the same rank), replacing any static struct default; `mandatory` asserts the exact final resolved list | Target knob must be a `seq` |
+| `prepend {k}` (on `panel`) | Composes `seq` lists across overlays in precedence order (and application order within the same rank), replacing any static struct default; `mandatory` asserts the exact final resolved list (`KnobMeta.isPrepend` exposes it) | Target knob must be a `seq`; rejected inside `knobs` `laws:` (authority policy stays on `panel`) |
 | `hidden {k}` / `removed k: "msg"` (on `surface`) | Hides keys from `--help` or emits a migration error on retired keys across CLI/env/TOML/JSON | `hidden` targets are admitted; `removed` keys cannot collide with live knobs, aliases, or abbreviations |
 | `verify<Panel>` | Validates constant policy/preset/mode overlays (pass `checkRequired = false` for partial overlays when a `knobs` struct has `required` knobs; `check` invariants still execute) | Runs full parser + precedence + law + `check` validation inside `static:` |
 
@@ -199,7 +199,7 @@ See [Appendix A: Reference](docs/appendix-a-reference.md) for the full exported 
 ## Running tests & building docs
 
 ```sh
-nimble test       # all 13 test suites on both --mm:orc and --mm:refc
+nimble test       # all 14 test suites on both --mm:orc and --mm:refc
 nimble examples   # compile and run all 4 standalone examples
 nimble lint       # verify formatting with nph --check
 nimble bookcheck  # verify every book listing and compiler-error block

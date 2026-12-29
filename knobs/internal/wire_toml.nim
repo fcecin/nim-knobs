@@ -7,7 +7,7 @@ import std/[os, sets, strutils, tables, unicode]
 
 import results
 
-import ./[parsers, reflect, resolver, types, wire_json]
+import ./[parsers, prover, reflect, resolver, types, wire_json]
 
 const
   MaxTomlBytes* = 16 * 1024 * 1024
@@ -631,7 +631,13 @@ proc applyTomlOverlay*[T](
     optMetas: openArray[KnobMeta],
     invariant: KnobInvariant[T] = nil,
 ): Result[T, string] =
-  let panel = CompiledPanel(precedence: @[KnobRank("toml"), krDefault])
+  when hasTypeSchemaLaws[T]():
+    const schemaPanel = compilePanel(
+      PanelSpec(precedence: @["toml", "default"]), [("", $T, schemaMetas(default(T)))]
+    )
+    let panel = schemaPanel
+  else:
+    let panel = CompiledPanel(precedence: @[KnobRank("toml"), krDefault])
   var entries = newSeqOfCap[OverlayEntry](tomlVals.len)
   for k, sv in tomlVals.pairs():
     entries.add(OverlayEntry(key: k, val: sv.val, source: sv.source))

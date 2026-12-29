@@ -21,6 +21,7 @@ type
     notic: seq[KnobNotice]
     baseState: T
     baseMetas: seq[KnobMeta]
+    gateParentMap: Table[string, string]
     baseNotices: seq[KnobNotice]
     surfaceDefaults: seq[OverlayEntry]
     baseRequiredMsgs: Table[string, string]
@@ -42,6 +43,7 @@ type
     validate: bool,
     checkRequired: bool,
     isInit: bool,
+    runInvariants: bool,
   ): Result[void, string] {.nimcall, gcsafe, raises: [].}
 
   SessionFormatFn[T] =
@@ -143,6 +145,12 @@ func dispKey(keyMap: WireKeyMap, key: string): string =
 
 func sessionJsonCamelKeys*[T](s: KnobSession[T]): bool =
   return s.core.jsonCamelKeys
+
+func sessionGateParentMap*[T](s: KnobSession[T]): lent Table[string, string] =
+  return s.core.gateParentMap
+
+func sessionHasMissingRequired*[T](s: KnobSession[T]): bool =
+  return s.core.hasMissingRequired
 
 func state*[T](s: KnobSession[T]): lent T =
   return s.core.data
@@ -420,7 +428,10 @@ func applyImpliesStep[T](
         if not isDeferredExplicitTrue(deferred, k):
           impliedTurnedOn.incl(k)
         discard seedOptGroupFromBase(obj, baseObj, k)
-        discard setBoolKnob(obj, k, true)
+        if not setBoolKnob(obj, k, true):
+          return err(
+            "implied target '" & dispKey(keyMap, k) & "' is not a writable boolean knob"
+          )
         changed = true
       if not hadProv or outranks(p.precedence, r, prov.getOrDefault(k)):
         prov[k] = r
@@ -439,11 +450,17 @@ func applyImpliesStep[T](
     let ancChain = gateAncestors(parentOf, dstKey)
     for idx in countdown(ancChain.len - 1, 0):
       let ak = ancChain[idx]
+      if not isGateChainOn(obj, parentOf, ak):
+        break
       if not cl.derivedRank.hasKey(ak):
+        if not readBoolKnob(obj, ak).get(false):
+          break
         continue
       let ar = cl.derivedRank.getOrDefault(ak)
       let ac = cl.derivedCause.getOrDefault(ak, cause)
       applyImpliedKey(ak, ar, ac)
+      if not readBoolKnob(obj, ak).get(false):
+        break
     if isGateChainOn(obj, parentOf, dstKey):
       applyImpliedKey(dstKey, r, cause)
   return ok()
@@ -633,22 +650,22 @@ func checkConflicts[T](
 func collectGateNotices[T](
     panel: CompiledPanel,
     metas: openArray[KnobMeta],
+    parentOf: Table[string, string],
     obj: T,
     prov: KnobProvenance,
     deferred: Table[string, SourcedVal],
     keyMap: WireKeyMap,
 ): seq[KnobNotice] =
-  let metaParent = panelGateParentMap(panel, metas)
   var parentIdx: Table[string, int]
   for i, p in panel.gateParents:
     parentIdx[p] = i
   var byParent = newSeq[seq[KnobNotice]](panel.gateParents.len)
   var extra: seq[KnobNotice]
   for m in metas:
-    if not metaParent.hasKey(m.name) or not prov.hasKey(m.name) or
+    if not parentOf.hasKey(m.name) or not prov.hasKey(m.name) or
         not outranks(panel.precedence, prov.getOrDefault(m.name), krDefault):
       continue
-    let offParent = disabledGateAncestor(obj, metaParent, m.name)
+    let offParent = disabledGateAncestor(obj, parentOf, m.name)
     if offParent.len == 0:
       continue
     if m.isBool:
@@ -937,17 +954,30 @@ proc verifyMandatoryAndNotices[T](
         return err("unknown overlay knob: '" & entry.key & "'")
       if entry.mandatory:
         let offAnc = disabledGateAncestor(nextObj, parentOf, entry.key)
-        if offAnc.len > 0 and not probe.parsedFalse:
-          let dKey = dispKey(keyMap, entry.key)
-          let dAnc = dispKey(keyMap, offAnc)
-          return err(
-            if entry.mandatoryMsg.len > 0:
-              entry.mandatoryMsg
-            else:
-              "mandatory knob '" & dKey & "' is disabled because '" & dAnc &
-                "' is not enabled"
-          )
-        if offAnc.len == 0 and probe.differs:
+        if offAnc.len > 0:
+          var liveDiffers = not probe.parsedFalse
+          if not liveDiffers and not isDisabledOptGroupChild(nextObj, entry.key):
+            let liveProbe = ?probeLiveKnobVal(
+              nextObj,
+              effBaseState,
+              entry.key,
+              entry.val,
+              false,
+              KnobVal(),
+              displayKey = shownKey,
+            )
+            liveDiffers = liveProbe.found and liveProbe.differs
+          if liveDiffers:
+            let dKey = dispKey(keyMap, entry.key)
+            let dAnc = dispKey(keyMap, offAnc)
+            return err(
+              if entry.mandatoryMsg.len > 0:
+                entry.mandatoryMsg
+              else:
+                "mandatory knob '" & dKey & "' is disabled because '" & dAnc &
+                  "' is not enabled"
+            )
+        elif probe.differs:
           return err(formatMandatoryProbeErr(entry, probe, keyMap))
       let hasHigher =
         nextProv.hasKey(entry.key) and
@@ -975,6 +1005,7 @@ proc resolveSession[T](
     validate = true,
     checkRequired = true,
     isInit = false,
+    runInvariants = true,
 ): Result[void, string] =
   for ov in candidateOverlays:
     if not hasRank(panel.precedence, ov.rank):
@@ -988,7 +1019,7 @@ proc resolveSession[T](
       core.baseMetas
     else:
       schemaMetas(effBaseState)
-  let parentOf = panelGateParentMap(panel, effMetas)
+  let parentOf = core.gateParentMap
   let keyMap = WireKeyMap(renames: core.canonicalToWire, camel: core.diagCamelKeys)
 
   var sortedOverlays = candidateOverlays
@@ -1053,16 +1084,19 @@ proc resolveSession[T](
     )
     # Defer struct `check` only on `initSession` while a required knob is missing.
     # Every `apply`, `retract`, and `verify` with `validate = true` always runs checks.
-    if not isInit or reqRes.isOk():
-      ?runKnobInvariants(nextObj)
-    if not core.invariant.isNil():
-      ?core.invariant(nextObj)
-    if not invariant.isNil() and invariant != core.invariant:
-      ?invariant(nextObj)
+    if runInvariants:
+      if not isInit or reqRes.isOk():
+        ?runKnobInvariants(nextObj)
+      if not core.invariant.isNil():
+        ?core.invariant(nextObj)
+      if not invariant.isNil() and invariant != core.invariant:
+        ?invariant(nextObj)
 
   let noticeMetas = effectiveMetasWithProv(nextObj, effMetas, nextProv)
   nextNotices.add(
-    panel.collectGateNotices(noticeMetas, nextObj, nextProv, cleanDeferred, keyMap)
+    panel.collectGateNotices(
+      noticeMetas, parentOf, nextObj, nextProv, cleanDeferred, keyMap
+    )
   )
 
   core.data = nextObj
@@ -1082,6 +1116,7 @@ proc resolveSessionDispatch[T](
     validate: bool,
     checkRequired: bool,
     isInit: bool,
+    runInvariants: bool,
 ): Result[void, string] {.nimcall, gcsafe, raises: [].} =
   mixin parseKnobScalar, `$`
   return resolveSession(
@@ -1092,6 +1127,7 @@ proc resolveSessionDispatch[T](
     validate = validate,
     checkRequired = checkRequired,
     isInit = isInit,
+    runInvariants = runInvariants,
   )
 
 func formatKnobsDispatch[T](
@@ -1127,15 +1163,50 @@ proc initSurfaceSession*[T](
     canonicalToWire: Table[string, string] = initTable[string, string](),
     jsonCamelKeys = false,
     diagCamelKeys = false,
+    runInvariants = true,
 ): Result[KnobSession[T], string] =
   ## Internal Layer 2 entry point constructing a `KnobSession[T]` with surface metadata.
+  let stateMetas = schemaMetas(baseState)
+  if metas.len > 0:
+    ?checkUniqueMetaNames(metas, "caller metadata", $T)
+  when hasTypeSchemaLaws[T]():
+    ?checkPanelHasSchemaLaws(panel, stateMetas, $T)
+  else:
+    if panel.allMetas.len > 0:
+      ?checkUniqueMetaNames(panel.allMetas, "panel", $T)
   let effMetas =
     if metas.len > 0:
       @metas
     elif panel.allMetas.len > 0:
       panel.allMetas
     else:
-      schemaMetas(baseState)
+      stateMetas
+  var gateParentMap: Table[string, string]
+  when hasTypeSchemaLaws[T]():
+    gateParentMap = panelGateParentMap(panel, stateMetas)
+  else:
+    var stateByName = initTable[string, KnobMeta](max(16, stateMetas.len * 2))
+    for sm in stateMetas:
+      if stateByName.hasKey(sm.name):
+        return err("duplicate canonical knob name on " & $T & ": '" & sm.name & "'")
+      stateByName[sm.name] = sm
+    var rawGates: seq[RawGateCandidate]
+    for sm in stateMetas:
+      if sm.parent.len > 0:
+        rawGates.add((sm.parent, sm.name, "optGroup"))
+    for (child, parent) in panel.gates:
+      rawGates.add((parent, child, "panel"))
+    for m in effMetas:
+      if m.parent.len > 0:
+        rawGates.add((m.parent, m.name, "caller metadata"))
+    let reduced = ?reduceGateGraph(rawGates, stateByName)
+    gateParentMap = reduced.parentMap
+    var gateParentSet = initHashSet[string]()
+    for gp in reduced.gateParents:
+      gateParentSet.incl(gp)
+    ?validatePanelLawGraph(
+      panel, stateByName, gateParentMap, gateParentSet, reduced.edges, $T
+    )
   var session = KnobSession[T](
     initialized: true,
     panel: panel,
@@ -1147,6 +1218,7 @@ proc initSurfaceSession*[T](
       data: baseState,
       baseState: baseState,
       baseMetas: effMetas,
+      gateParentMap: gateParentMap,
       baseNotices: @baseNotices,
       surfaceDefaults: @surfaceDefaults,
       baseRequiredMsgs: baseRequiredMsgs,
@@ -1157,7 +1229,9 @@ proc initSurfaceSession*[T](
       invariant: invariant,
     ),
   )
-  ?session.resolveFn(panel, session.core, @[], invariant, validate, false, true)
+  ?session.resolveFn(
+    panel, session.core, @[], invariant, validate, false, true, runInvariants
+  )
   return ok(session)
 
 proc initSession*[T](
@@ -1186,7 +1260,7 @@ proc applyOverlaysImpl[T](
     return err("panel mismatch: session was initialized with a different panel")
   let nextApplied = collapseNamedOverlays(session.core.appliedOverlays, overlays)
   return session.resolveFn(
-    panel, session.core, nextApplied, invariant, validate, checkRequired, false
+    panel, session.core, nextApplied, invariant, validate, checkRequired, false, true
   )
 
 proc apply*[T](
@@ -1274,7 +1348,7 @@ proc retractManyImpl[T](
     if not drop:
       filtered.add(ov)
   return session.resolveFn(
-    panel, session.core, filtered, invariant, validate, checkRequired, false
+    panel, session.core, filtered, invariant, validate, checkRequired, false, true
   )
 
 proc retractMany*[T](

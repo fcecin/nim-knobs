@@ -122,6 +122,8 @@ func projectMetas(
       wm.requires[i] = proj(wm.requires[i])
     for i in 0 ..< wm.conflicts.len:
       wm.conflicts[i] = proj(wm.conflicts[i])
+    for i in 0 ..< wm.declaredLaws.len:
+      wm.declaredLaws[i].target = proj(wm.declaredLaws[i].target)
     projected.add(wm)
   return projected
 
@@ -276,14 +278,12 @@ func proveSurfaceConflicts(
   for k in idx.allNames:
     let m = enriched.getOrDefault(k)
     let cliSeqIrrevocable =
-      cliOnly and m.isRepeatable and m.seqElemIrrevocable and
-      (m.defaultActive or (m.defaultValue.len > 0 and m.defaultValue != "[]"))
+      cliOnly and m.isRepeatable and m.seqElemIrrevocable and m.defaultActive
     let forcedDefault =
       m.defaultIrrevocable or (m.defaultSetIrrevocable and defaultsMap.hasKey(k)) or
       cliSeqIrrevocable or (
         k notin admittedSet and (
           m.defaultActive or (m.isBool and m.defaultValue.toLowerAscii() == "true") or
-          (m.isRepeatable and m.defaultValue.len > 0 and m.defaultValue != "[]") or
           (m.typeName == "string" and m.defaultValue.strip().len > 0)
         )
       )
@@ -375,8 +375,14 @@ func compileSurface*(
 ): CompiledSurface {.compileTime.} =
   ## Compiles and proves a Layer 2 `SurfaceSpec` against a compiled Layer 1 panel at CTFE.
   let idx = collectGroups(panel.groups)
+  let panelLawRes =
+    checkPanelHasSchemaLaws(panel, idx.allMetas, "surface '" & sSpec.name & "'")
+  doAssert panelLawRes.isOk(), panelLawRes.error()
+  let enrichedList = enrichPanelMetas(panel, idx.allMetas)
+  doAssert enrichedList == panel.allMetas,
+    "surface '" & sSpec.name & "' panel.groups metadata does not match panel.allMetas"
   var enriched = initTable[string, KnobMeta]()
-  for em in enrichPanelMetas(panel, idx.allMetas):
+  for em in enrichedList:
     enriched[em.name] = em
   let codecs = validateSurfaceCodecs(panel, sSpec)
 
@@ -603,6 +609,11 @@ func compileSurface*(
       if target in admittedSet:
         liveConflicts.add(target)
     em.conflicts = liveConflicts
+    var liveDeclared: seq[DeclaredKnobLaw]
+    for law in em.declaredLaws:
+      if law.target in admittedSet:
+        liveDeclared.add(law)
+    em.declaredLaws = liveDeclared
     sMetas.add(em)
     sCanonIds.add("admitted:" & k)
 
@@ -715,12 +726,23 @@ proc syncSurfaceDefaults*[T](
   var synced = rawSurf
   if versionStr.len > 0 and synced.version.len == 0:
     synced.version = versionStr
+  var stByName = initTable[string, KnobMeta]()
+  for sm in schemaMetas(st):
+    stByName[sm.name] = sm
+  var surfDefSet = initHashSet[string]()
+  for (dk, _) in rawSurf.defaults:
+    surfDefSet.incl(dk)
   for i in 0 ..< synced.metas.len:
-    let actual = readKnobStr(st, synced.metas[i].name)
+    let k = synced.metas[i].name
+    let actual = readKnobStr(st, k)
     doAssert actual.isSome(),
-      "surface '" & synced.name & "' knob '" & synced.metas[i].name &
-        "' does not exist on state " & $T
+      "surface '" & synced.name & "' knob '" & k & "' does not exist on state " & $T
     synced.metas[i].defaultValue = actual.get()
+    if stByName.hasKey(k):
+      let sm = stByName.getOrDefault(k)
+      let seededIrrev = k in surfDefSet and sm.defaultSetIrrevocable
+      synced.metas[i].defaultIrrevocable = sm.defaultIrrevocable or seededIrrev
+      synced.metas[i].defaultActive = sm.defaultActive or seededIrrev
   return synced
 
 func buildRejectedFlags(

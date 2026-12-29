@@ -45,6 +45,8 @@ proc extractItems*(n: NimNode): seq[string] {.compileTime.} =
   of nnkAccQuoted:
     return @[identText(n)]
   of nnkCurly:
+    if n.len == 0:
+      error("empty `{}` knob set is not allowed", n)
     var items: seq[string]
     for ch in n:
       items.add(extractItems(ch))
@@ -94,6 +96,14 @@ type ParsedKnobs = object
   recList: NimNode
   fieldNames: seq[NimNode]
   checks: seq[tuple[cond: NimNode, msg: string]]
+  lawsSpec: PanelSpec
+
+proc parseLawsBlock(
+  stmt: NimNode,
+  spec: var PanelSpec,
+  checks: var seq[tuple[cond: NimNode, msg: string]],
+  allowPrepend = true,
+) {.compileTime.}
 
 proc parseKnobsBody(body: NimNode): ParsedKnobs {.compileTime.} =
   var parsed = ParsedKnobs(recList: newNimNode(nnkRecList))
@@ -117,6 +127,10 @@ proc parseKnobsBody(body: NimNode): ParsedKnobs {.compileTime.} =
       )
     if head == "check" and not looksLikeKnobField:
       parsed.checks.add(parseCheckStmt(stmt))
+      continue
+    if head == "laws" and not looksLikeKnobField and stmt.kind == nnkCall and
+        stmt.len == 2 and stmt[1].kind == nnkStmtList:
+      parseLawsBlock(stmt, parsed.lawsSpec, parsed.checks, allowPrepend = false)
       continue
     case head
     of "priv":
@@ -274,8 +288,19 @@ macro knobs*(typeName, body: untyped): untyped =
   let
     symAssertUnique = bindSym"assertSchemaUnique"
     symSchemaMetas = bindSym"schemaMetas"
+    symSchemaMetasNoSelfLaws = bindSym"schemaMetasNoSelfLaws"
+    symCompileSchemaLaws = bindSym"compileSchemaLaws"
+    symCompilePanel = bindSym"compilePanel"
+    symPanelSpec = bindSym"PanelSpec"
+    symSchemaLawRule = bindSym"SchemaLawRule"
+    symHasTypeSchemaLaws = bindSym"hasTypeSchemaLaws"
+    symInitSurfaceSession = bindSym"initSurfaceSession"
+    symSessionHasMissingRequired = bindSym"sessionHasMissingRequired"
+    symDiff = bindSym"diff"
+    symJoin = bindSym"join"
     symRunInvariants = bindSym"runKnobInvariants"
     symKnobCheck = bindSym"knobCheck"
+    symKnobLaws = bindSym"knobLaws"
     symFormatKnobs = bindSym"formatKnobs"
     symHasEmptyRequired = bindSym"hasEmptyRequired"
     symExpectOrAssert = bindSym"expectOrAssert"
@@ -284,13 +309,34 @@ macro knobs*(typeName, body: untyped): untyped =
     symResErr = bindSym"err"
     checkProcSym = ident("check" & typeName.strVal & "Invariants")
     selfCheckSym = ident("check" & typeName.strVal & "Self")
+    selfLawsSym = ident("laws" & typeName.strVal & "Self")
     dollarSym = nnkAccQuoted.newTree(ident("$"))
     selfStateParam = genSym(nskParam, "knobsSelfState")
     checkStateParam = genSym(nskParam, "knobsCheckState")
     genericT = ident("KnobsInternalSelfT")
+    genericLawsT = ident("KnobsInternalLawsT")
+    hasOwnLaws =
+      parsed.lawsSpec.implies.len > 0 or parsed.lawsSpec.requires.len > 0 or
+      parsed.lawsSpec.gates.len > 0 or parsed.lawsSpec.conflicts.len > 0
 
   var outStmts = newStmtList()
   var typePragmas = nnkPragma.newTree(emitKnobCodecPrag(typeName.strVal, outStmts))
+  if hasOwnLaws:
+    let lawSpecLit = newLit(parsed.lawsSpec)
+    let originLit = newStrLitNode(typeName.strVal)
+    outStmts.add(
+      quote do:
+        func `selfLawsSym`*[`genericLawsT`](
+            _: typedesc[`genericLawsT`]
+        ): seq[`symSchemaLawRule`] =
+          const compiledRules = `symCompileSchemaLaws`(
+            `lawSpecLit`,
+            `symSchemaMetasNoSelfLaws`(default(`genericLawsT`)),
+            `originLit`,
+          )
+          return compiledRules
+    )
+    typePragmas.add(newCall(symKnobLaws, selfLawsSym))
   if parsed.checks.len > 0:
     var selfBody = newStmtList()
     for fIdent in parsed.fieldNames:
@@ -343,12 +389,39 @@ macro knobs*(typeName, body: untyped): untyped =
         return `symRunInvariants`(`checkStateParam`)
 
       static:
-        `symAssertUnique`(`symSchemaMetas`(`typeName`()))
-        if not `symHasEmptyRequired`(`typeName`()):
-          `symExpectOrAssert`(
-            `checkProcSym`(`typeName`()),
-            astToStr(`typeName`) & " defaults violate check invariant: ",
+        let initVal = `typeName`()
+        let metas = `symSchemaMetas`(initVal)
+        `symAssertUnique`(metas)
+        when `symHasTypeSchemaLaws`[`typeName`]():
+          let schemaPanel = `symCompilePanel`(
+            `symPanelSpec`(precedence: @["default"]),
+            [("", astToStr(`typeName`), metas)],
           )
+          let closedRes = `symInitSurfaceSession`(
+            schemaPanel, initVal, validate = true, runInvariants = false
+          )
+          if closedRes.isErr():
+            doAssert false,
+              astToStr(`typeName`) & " defaults violate schema laws: " &
+                closedRes.error()
+          else:
+            let closedSess = closedRes.get()
+            if not `symSessionHasMissingRequired`(closedSess):
+              `symExpectOrAssert`(
+                `checkProcSym`(closedSess.state),
+                astToStr(`typeName`) & " defaults violate check invariant: ",
+              )
+            let drifted = `symDiff`(closedSess.state, initVal)
+            doAssert drifted.len == 0,
+              astToStr(`typeName`) &
+                " defaults are not a fixpoint of its laws (resolved values differ for: " &
+                `symJoin`(drifted, ", ") & "; update default values explicitly)"
+        else:
+          if not `symHasEmptyRequired`(initVal):
+            `symExpectOrAssert`(
+              `checkProcSym`(initVal),
+              astToStr(`typeName`) & " defaults violate check invariant: ",
+            )
 
       func `dollarSym`*(c: `typeName`): string =
         return `symFormatKnobs`(c)
@@ -392,6 +465,7 @@ proc parseLawsBlock(
     stmt: NimNode,
     spec: var PanelSpec,
     checks: var seq[tuple[cond: NimNode, msg: string]],
+    allowPrepend = true,
 ) {.compileTime.} =
   if stmt.len != 2 or stmt[1].kind != nnkStmtList:
     error("expected `laws:` block", stmt)
@@ -411,6 +485,11 @@ proc parseLawsBlock(
     elif rule.kind in {nnkCommand, nnkCall} and rule[0].kind == nnkIdent and
         rule.len >= 2:
       if rule[0].strVal == "prepend":
+        if not allowPrepend:
+          error(
+            "`prepend` is an overlay-authority rule; declare it inside a `panel` `laws:` block",
+            rule,
+          )
         for i in 1 ..< rule.len:
           spec.prepends.add(extractItems(rule[i]))
       else:

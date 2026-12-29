@@ -379,9 +379,134 @@ macro invokeKnobCodecPrag(
     break
   error("failed to resolve `knobCodec` hook attached to type: " & typeSym.repr, T)
 
+macro invokeKnobLaws(T: typedesc): untyped =
+  var typeSym = getType(T)[1]
+  var steps = 0
+  while steps < 16:
+    steps.inc()
+    let typeDef = getImpl(typeSym)
+    if typeDef.kind == nnkTypeDef and typeDef[0].kind == nnkPragmaExpr:
+      for p in typeDef[0][1]:
+        if p.kind in {nnkExprColonExpr, nnkCall} and p[0].eqIdent("knobLaws"):
+          return newCall(p[1], T)
+    if typeDef.kind == nnkTypeDef and typeDef[2].kind == nnkSym:
+      typeSym = typeDef[2]
+      continue
+    break
+  error("failed to resolve `knobLaws` hook attached to type: " & typeSym.repr, T)
+
+func hasTypeSchemaLaws*[T](): bool =
+  ## Compile-time-evaluable check whether `T` or any nested group carries `{.knobLaws.}`.
+  when T.hasCustomPragma(knobLaws):
+    return true
+  else:
+    when T is object:
+      let sample = default(T)
+      for _, fval in fieldPairs(sample):
+        when fval.hasCustomPragma(knobGroup):
+          if hasTypeSchemaLaws[typeof(fval)]():
+            return true
+        elif fval.hasCustomPragma(knobOptGroup):
+          type Inner = typeof(fval.get())
+          if hasTypeSchemaLaws[Inner]():
+            return true
+    return false
+
+func canReachGate(adj: Table[string, seq[string]], src, dst: string): bool =
+  if src == dst:
+    return false
+  var stack = adj.getOrDefault(src)
+  var visited = initHashSet[string]()
+  while stack.len > 0:
+    let cur = stack.pop()
+    if cur == dst:
+      return true
+    if cur in visited:
+      continue
+    visited.incl(cur)
+    for nxt in adj.getOrDefault(cur):
+      if nxt notin visited:
+        stack.add(nxt)
+  return false
+
+func applySchemaLaws*(
+    metas: var seq[KnobMeta], rules: openArray[SchemaLawRule], prefix: string
+) =
+  var adj = initTable[string, seq[string]](max(16, metas.len * 2))
+  for m in metas:
+    if m.parent.len > 0:
+      adj.mgetOrPut(m.parent, @[]).add(m.name)
+  for r in rules:
+    if r.kind != KnobLawKind.klGate:
+      continue
+    if r.srcIdx < 0 or r.srcIdx >= metas.len or r.dstIdx < 0 or r.dstIdx >= metas.len:
+      continue
+    let pName = metas[r.srcIdx].name
+    let cName = metas[r.dstIdx].name
+    if cName notin adj.getOrDefault(pName):
+      adj.mgetOrPut(pName, @[]).add(cName)
+    var hasGateLaw = false
+    for existing in metas[r.srcIdx].declaredLaws:
+      if existing.kind == KnobLawKind.klGate and existing.target == cName:
+        hasGateLaw = true
+        break
+    if not hasGateLaw:
+      metas[r.srcIdx].declaredLaws.add(
+        DeclaredKnobLaw(kind: KnobLawKind.klGate, target: cName, origin: r.origin)
+      )
+  for r in rules:
+    if r.kind != KnobLawKind.klGate:
+      continue
+    if r.srcIdx < 0 or r.srcIdx >= metas.len or r.dstIdx < 0 or r.dstIdx >= metas.len:
+      continue
+    let pName = metas[r.srcIdx].name
+    let curP = metas[r.dstIdx].parent
+    if curP.len == 0:
+      metas[r.dstIdx].parent = pName
+    elif curP != pName and canReachGate(adj, curP, pName) and
+        not canReachGate(adj, pName, curP):
+      metas[r.dstIdx].parent = pName
+  for r in rules:
+    if r.kind == KnobLawKind.klGate:
+      continue
+    if r.srcIdx < 0 or r.srcIdx >= metas.len or r.dstIdx < 0 or r.dstIdx >= metas.len:
+      continue
+    let srcName = metas[r.srcIdx].name
+    let dstName = metas[r.dstIdx].name
+    var effMsg = r.msg
+    if prefix.len > 0 and effMsg.len > 0 and srcName notin effMsg and
+        dstName notin effMsg:
+      effMsg = prefix & ": " & effMsg
+    var coalesced = false
+    template tryCoalesce(ownerIdx: int, targetName: string) =
+      for i in 0 ..< metas[ownerIdx].declaredLaws.len:
+        let ex = metas[ownerIdx].declaredLaws[i]
+        if ex.kind == r.kind and ex.target == targetName:
+          let exRaw = if ex.rawMsg.len > 0: ex.rawMsg else: ex.msg
+          if r.kind == KnobLawKind.klImplies or r.msg.len == 0 or exRaw == r.msg:
+            coalesced = true
+            break
+          if ex.msg.len == 0 and effMsg.len > 0:
+            metas[ownerIdx].declaredLaws[i].msg = effMsg
+            metas[ownerIdx].declaredLaws[i].rawMsg = r.msg
+            coalesced = true
+            break
+
+    tryCoalesce(r.srcIdx, dstName)
+    if not coalesced and r.kind == KnobLawKind.klConflict:
+      tryCoalesce(r.dstIdx, srcName)
+    if not coalesced:
+      metas[r.srcIdx].declaredLaws.add(
+        DeclaredKnobLaw(
+          kind: r.kind, target: dstName, msg: effMsg, rawMsg: r.msg, origin: r.origin
+        )
+      )
+
 func schemaMetas*[T](obj: T, prefix = "", parentGate = ""): seq[KnobMeta]
 
-func schemaMetasRaw*[T](obj: T, prefix = "", parentGate = ""): seq[KnobMeta] =
+func schemaMetasRaw*[T](
+    obj: T, prefix = "", parentGate = "", includeSelfLaws: static bool = true
+): seq[KnobMeta] =
   var metas: seq[KnobMeta]
   for fname, fval in fieldPairs(obj):
     when fval.hasCustomPragma(knobGroup):
@@ -436,7 +561,13 @@ func schemaMetasRaw*[T](obj: T, prefix = "", parentGate = ""): seq[KnobMeta] =
           seqElemIrrevocable: isSeqElemIrrevocable[typeof(fval)](),
         )
       )
+  when includeSelfLaws and T.hasCustomPragma(knobLaws):
+    applySchemaLaws(metas, invokeKnobLaws(T), prefix)
   return metas
+
+func schemaMetasNoSelfLaws*[T](obj: T): seq[KnobMeta] =
+  ## Reflects `T`'s local unprefixed metas without invoking `T`'s own `knobLaws` hook.
+  return schemaMetasRaw(obj, "", "", includeSelfLaws = false)
 
 # --- Unified single-pass read-only field dispatch template --------------------
 
@@ -914,11 +1045,6 @@ func setBoolKnob*[T](obj: var T, canonicalKey: string, value: bool, prefix = "")
       if fval.isSome():
         var inner = fval.get()
         if setBoolKnob(inner, canonicalKey, value, nextPfx):
-          fval = Opt.some(inner)
-          return true
-      elif value:
-        var inner = default(Inner)
-        if setBoolKnob(inner, canonicalKey, true, nextPfx):
           fval = Opt.some(inner)
           return true
     elif fval.hasCustomPragma(knob):

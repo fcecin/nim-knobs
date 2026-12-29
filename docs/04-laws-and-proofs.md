@@ -10,17 +10,17 @@ Procedural validation checks only the single flag combination currently being ex
 
 | Law | Type Domain | Runtime Semantics | Compile-Time Proof |
 | --- | --- | --- | --- |
-| `a ==> b` | `bool ==> bool` | Enabling `a` activates `b` (and `b`'s gate ancestors) at `a`'s rank | Both sides `bool`; acyclic alone and with `?>`; gated child cannot imply its own gate ancestor; every surface admitting `a` admits `b` |
+| `a ==> b` | `bool ==> bool` | Enabling `a` activates `b` (and `b`'s gate ancestors) at `a`'s rank | Both sides `bool`; acyclic alone and with `?>`; gated child cannot imply its own gate ancestor; every surface admitting `a` admits `b` (and any reachable default-true `a` must be admitted) |
 | `a --> b` | `any --> any` | Active `a` requires active `b`; fails validation if `b` is inactive (mutual pairs like `tlsCert --> tlsKey; tlsKey --> tlsCert` are allowed) | No self-requires (`a --> a`); forbids `child --> ancestor`; every surface admitting `a` admits `b` (and non-admitted default-active `a` requires `b` to be admitted or provably always-on) |
-| `a ?> b` | `bool ?> any` | `a` gates `b`; when `a` is `false`, `b` is validated, deferred, and warned | Parent is `bool`; acyclic; every surface admitting `b` admits `a` |
+| `a ?> b` | `bool ?> any` | `a` gates `b`; when `a` is `false`, `b` is validated, deferred, and warned (except explicit `false` booleans and empty lists) | Parent is `bool`; acyclic; multiple parents on one child must form one chain; every surface admitting `b` admits `a` |
 | `a >< b` | `any >< any` | `a` and `b` cannot be active together | No self-conflict; forced-active closure cannot force both `a` and `b` active |
 
 Both `-->` and `><` share one unified definition of an **active knob**:
 
 - Behind a disabled `?>` gate, a knob is always **inert** (not active).
 - A `bool` knob is active when `true`.
-- A `string`, `Opt[T]`, or `seq[T]` knob is active when non-empty / `isSome()`.
-- Numeric, `enum`, and `distinct` scalar knobs are active when **provenanced** (set by an overlay or explicitly seeded by a surface `defaults` rule, rather than untouched default).
+- A `string` knob is active when non-whitespace; an `Opt[T]` knob is active when `isSome()` and its inner value is non-empty / `true` (`Opt.some("")` and `Opt.some(false)` are inactive); a `seq[T]` knob is active when it has at least one non-empty element (so `@[" "]` is inactive while `@[false]` is active).
+- Numeric, `enum`, and non-sentinel `distinct` scalar knobs are active when **provenanced** (set by an overlay or explicitly seeded by a surface `defaults` rule, rather than untouched default).
 
 ## 4.2 Laws in action
 
@@ -106,7 +106,7 @@ Compiler output:
 
 <!-- error: code/ch04/cycle_fails.nim -->
 ```
-fatal.nim(53, 5) Error: unhandled exception: knobs/internal/prover.nim(74, 7) `state.getOrDefault(v) != 1` panel implies (==>) cycle at 'beta' [AssertionDefect]
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/prover.nim(72, 3) `res.isOk()` panel implies (==>) cycle at 'beta' (via 'alpha' from panel) [AssertionDefect]
 ```
 
 The prover checks acyclicity across `==>`, `?>`, and the combined graph `==> + ?>`. Mutual requirements (`tlsCert --> tlsKey` and `tlsKey --> tlsCert`) are allowed because `-->` is a check rather than a state mutation.
@@ -148,6 +148,30 @@ fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(301, 7) 
 ```
 
 Note the exact proof boundary: the four graph laws are proved globally across all forced-active paths at compile time, whereas arbitrary pure Nim `check expr: "msg"` predicates are executed at compile time on concrete default states (whenever no active `required` knob is empty) and on constant overlays passed to `verify<Panel>`, and enforced at runtime on every `apply` and load.
+
+## 4.5 Where laws live: schema-bound (`knobs`) vs. assembly (`panel`)
+
+When two isolated frontends share a core schema `{b, c, d, e, f}` while owning disjoint outer knobs (`{a, b..f}` for a CLI binary and `{b..f, g}` for an embedded library), place each law on the narrowest owner:
+
+- **On `knobs` (`laws:` with `==>`, `-->`, `?>`, `><`):** intrinsic domain physics over `{b..f}` that must hold in every binary, library, standalone `surface`, or `loadToml`/`parseToml` consumer. Endpoints and globs bind early to schema-local ordinals (preventing outer glob capture and handling repeated `group` / `optGroup` embeddings losslessly), defaults must be a fixpoint of the schema's laws, and every consuming `panel` re-proves the merged graph globally while `assertPanelMatchesState` (CTFE) and `initSession` (runtime) verify the panel against reflected `T` metadata (note that explicit `validate = false` on `initSession`/`apply` still allows staging partial overlays before validation).
+- **On `panel` (`precedence`, `prepend`, and cross-group `laws:`):** entrypoint authority order, list accumulation policy (`prepend`, exposed via `KnobMeta.isPrepend`), and rules spanning frontend-specific groups (`a` or `g` interacting with `{b..f}`). Placing `prepend` inside a `knobs` `laws:` block fails at compile time:
+
+<!-- listing: code/ch04/prepend_on_knobs_fails.nim -->
+```nim
+# ch04/prepend_on_knobs_fails.nim
+import knobs/core
+
+knobs BadPrependConf:
+  peers seq[string], "Bootstrap peers."
+
+  laws:
+    prepend {peers}
+```
+
+<!-- error: code/ch04/prepend_on_knobs_fails.nim -->
+```
+docs/code/ch04/prepend_on_knobs_fails.nim(8, 5) Error: `prepend` is an overlay-authority rule; declare it inside a `panel` `laws:` block
+```
 
 ---
 

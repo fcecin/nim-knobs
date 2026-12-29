@@ -1,0 +1,1 @@
+docs/code/ch04/prepend_on_knobs_fails.nim(8, 5) Error: `prepend` is an overlay-authority rule; declare it inside a `panel` `laws:` block

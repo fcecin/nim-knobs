@@ -98,6 +98,32 @@ fatal.nim(53, 5) Error: unhandled exception: BrokenConf defaults violate check i
 
 And because `{.knobCheck.}` travels with the Nim type symbol itself, struct invariants continue to execute even when another module selectively imports only the type (`from myconfs import ServerConf`), aliases it, or embeds it inside a larger nested struct.
 
+## 2.3 Schema-bound domain `laws:` on `knobs`
+
+Intrinsic domain rules (`==>`, `-->`, `?>`, `><`) that hold wherever a struct's fields appear can also be declared directly inside a `laws:` block on `knobs` (leaving `precedence` and `prepend` on `panel`):
+
+- **Proved at definition time with fixpoint defaults:** `knobs` compiles its own local graph inside `static:` and checks that `T()` is already a fixpoint of its laws (`diff(closed, T()) == @[]`). Because this proof instantiates `initSession[T]` at definition time, any custom scalar parser used by a field on that struct (such as `knobs/net` for `Port` or `IpAddress`) must already be imported in the defining module (zero-law `knobs` structs have no such requirement).
+
+<!-- listing: code/ch02/non_fixpoint_fails.nim -->
+```nim
+# ch02/non_fixpoint_fails.nim
+import knobs/core
+
+knobs NonFixpointConf:
+  secure bool, "Require secure mode.", default = true
+  tls bool, "Enable TLS.", default = false
+
+  laws:
+    secure ==> tls
+```
+
+<!-- error: code/ch02/non_fixpoint_fails.nim -->
+```
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/core_dsl.nim(415, 13) `drifted`gensym2.len == 0` NonFixpointConf defaults are not a fixpoint of its laws (resolved values differ for: tls; update default values explicitly) [AssertionDefect]
+```
+
+- **Travels automatically with the type:** Just like `{.knobCheck.}`, schema-bound laws bind early to local field ordinals (`{.knobLaws.}` -> `KnobMeta.declaredLaws`), so local globs never capture outer frontend knobs, repeated prefixed `group` embeddings (`primary` / `backup`) rebase cleanly with prefixed custom messages, `optGroup` refines inner `?>` gates into a single-parent tree, and standalone `surface S(MyConf):`, `parseToml`/`loadToml`, raw `compilePanel`, and isolated `panel`s all enforce the exact same domain laws automatically.
+
 ---
 
 [Contents](README.md) · Previous: [1. The Problem: Defaults, Precedence, and Flag Soup](01-the-problem.md) · Next: [3. Your First Panel: Ranks, Overlays, and Provenance](03-first-panel.md)

@@ -21,6 +21,8 @@ template knobOptGroup*(
 
 template knobCheck*(fn: typed) {.pragma.}
 
+template knobLaws*(fn: typed) {.pragma.}
+
 template knobCodec*(readFn, codecFn: typed) {.pragma.}
 
 type
@@ -85,12 +87,28 @@ type
 
   PrependBucket* = tuple[rank: KnobRank, source: string, val: KnobVal]
 
+  KnobLawKind* {.pure.} = enum
+    klImplies
+    klRequires
+    klGate
+    klConflict
+
+  SchemaLawRule* = object
+    kind*: KnobLawKind
+    srcIdx*, dstIdx*: int
+    msg*, origin*: string
+
+  DeclaredKnobLaw* = object
+    kind*: KnobLawKind
+    target*, msg*, rawMsg*, origin*: string
+
   KnobMeta* = object
     name*, fieldName*, alias*, abbr*, desc*, typeName*, defaultValue*, parent*: string
-    isBool*, isRepeatable*, isSecret*, required*, hidden*: bool
+    isBool*, isRepeatable*, isSecret*, isPrepend*, required*, hidden*: bool
     defaultActive*, defaultIrrevocable*, defaultSetIrrevocable*, seqElemIrrevocable*:
       bool
     implies*, requires*, conflicts*: seq[string]
+    declaredLaws*: seq[DeclaredKnobLaw]
 
   WireFieldKind* {.pure.} = enum
     wfkValue

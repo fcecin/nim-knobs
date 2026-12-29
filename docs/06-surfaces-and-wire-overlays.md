@@ -125,7 +125,7 @@ The CTFE prover rejects the surface before compilation finishes:
 
 <!-- error: code/ch06/surface_gate_fails.nim -->
 ```
-fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(590, 7) `em.parent in admittedSet` surface 'MissingGateJson' admits 'tls-cert' without gate parent 'tls' [AssertionDefect]
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/surface.nim(596, 7) `em.parent in admittedSet` surface 'MissingGateJson' admits 'tls-cert' without gate parent 'tls' [AssertionDefect]
 ```
 
 The same admission-closure rule applies to `a ==> b` and `a --> b`: any surface admitting `a` must also admit `b` (and if `a` in `a --> b` is non-admitted but default-active, `b` must be admitted or provably always-on with no mutable admitted gate ancestor).

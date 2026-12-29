@@ -120,7 +120,7 @@ jobs:
   test-matrix-cross-os:
     name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -205,7 +205,7 @@ jobs:
     name: Nimble tasks (ubuntu-latest)
     needs: prepare-nim-linux
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nim
@@ -235,7 +235,7 @@ jobs:
   nimble-tasks-windows:
     name: Nimble tasks (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nim

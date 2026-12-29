@@ -63,22 +63,13 @@ func expandTarget*(
   doAssert matched.len > 0, "panel glob matches zero knobs: '" & pat & "'"
   return matched
 
-func assertAcyclic(edges: openArray[KnobEdge], label: string) {.compileTime.} =
-  var adj: Table[string, seq[string]]
-  var state: Table[string, int]
-  for (u, v) in edges:
-    adj.mgetOrPut(u, @[]).add(v)
-  proc dfs(u: string) =
-    state[u] = 1
-    for v in adj.getOrDefault(u):
-      doAssert state.getOrDefault(v) != 1, "panel " & label & " cycle at '" & v & "'"
-      if state.getOrDefault(v) == 0:
-        dfs(v)
-    state[u] = 2
-
-  for u in adj.keys():
-    if state.getOrDefault(u) == 0:
-      dfs(u)
+func assertAcyclic(
+    edges: openArray[KnobEdge],
+    label: string,
+    origins: Table[KnobEdge, string] = initTable[KnobEdge, string](),
+) {.compileTime.} =
+  let res = checkEdgesAcyclic(edges, label, origins)
+  doAssert res.isOk(), res.error()
 
 func collectGroups*(
     groups: openArray[(string, string, seq[KnobMeta])]
@@ -194,6 +185,7 @@ func enrichPanelMetas*(
     var em = m
     if parentOf.hasKey(m.name):
       em.parent = parentOf.getOrDefault(m.name)
+    em.isPrepend = m.name in panel.prependKeys
     em.implies = impliesMap.getOrDefault(m.name)
     em.requires = requiresMap.getOrDefault(m.name)
     em.conflicts = conflictsMap.getOrDefault(m.name)
@@ -224,35 +216,8 @@ func proveNoTransitiveGateCycles(
   var gateParentSet = initHashSet[string]()
   for gp in gateParents:
     gateParentSet.incl(gp)
-  var gateUnlockEdges: seq[KnobEdge]
-  var seenUnlock = initHashSet[KnobEdge]()
-  for child in gateParentMap.keys():
-    let childAncs = gateAncestors(gateParentMap, child)
-    var stack = impliesMap.getOrDefault(child)
-    var visited = initHashSet[string]()
-    while stack.len > 0:
-      let cur = stack.pop()
-      if cur in visited:
-        continue
-      visited.incl(cur)
-      doAssert not isGateAncestor(gateParentMap, child, cur),
-        "gated child '" & child & "' cannot transitively imply its own gate ancestor '" &
-          cur & "'"
-      if cur in gateParentSet:
-        for anc in childAncs:
-          let edge = (anc, cur)
-          if edge notin seenUnlock:
-            seenUnlock.incl(edge)
-            gateUnlockEdges.add(edge)
-      for nxt in impliesMap.getOrDefault(cur):
-        if nxt notin visited:
-          stack.add(nxt)
-      let gp = gateParentMap.getOrDefault(cur)
-      if gp.len > 0 and gp notin visited and not isGateAncestor(
-        gateParentMap, child, gp
-      ):
-        stack.add(gp)
-  assertAcyclic(gateUnlockEdges, "gate-unlock (?> + ==>)")
+  let res = checkNoTransitiveGateCycles(gateParentSet, gateParentMap, impliesMap)
+  doAssert res.isOk(), res.error()
 
 func proveConflictFreedom(
     idx: PanelNameIndex,
@@ -281,14 +246,98 @@ func proveConflictFreedom(
       doAssert not (c.a in forced and c.b in forced),
         "impossible laws: activating '" & u & "' forces conflicting knobs '" & c.a &
           "' and '" & c.b & "'"
-  if panelReqSeeds.len > 0:
-    let reqForced = forcedClosure(
-      panelReqSeeds, impliesMap, requiresMap, gateParentMap, panelReqByGate
-    )
-    for c in conflictRules:
-      doAssert not (c.a in reqForced and c.b in reqForced),
-        "impossible panel: ungated required knobs force conflicting '" & c.a & "' and '" &
-          c.b & "'"
+
+func compileSchemaLaws*(
+    spec: PanelSpec, localMetas: openArray[KnobMeta], origin: string
+): seq[SchemaLawRule] {.compileTime.} =
+  ## Resolves schema-local laws early against `localMetas` into immutable ordinals.
+  doAssert spec.prepends.len == 0,
+    "schema '" & origin &
+      "': prepend is an overlay-authority rule; declare it inside a panel laws: block"
+  let idx = collectGroups([("", "", @localMetas)])
+  var nameToIdx = initTable[string, int](max(16, localMetas.len * 2))
+  for i, m in localMetas:
+    nameToIdx[m.name] = i
+
+  var rules: seq[SchemaLawRule]
+  for (l, r) in spec.implies:
+    let lhs = expandTarget(l, idx)
+    let rhs = expandTarget(r, idx)
+    doAssert lhs.len > 0 and rhs.len > 0,
+      "schema '" & origin & "' implies rule matches zero knobs"
+    for f in lhs:
+      doAssert idx.byName.getOrDefault(f).isBool,
+        "schema '" & origin & "' implies source must be bool: '" & f & "'"
+      for t in rhs:
+        doAssert idx.byName.getOrDefault(t).isBool,
+          "schema '" & origin & "' implies target must be bool: '" & t & "'"
+        doAssert f != t,
+          "schema '" & origin & "' implies cannot self-target: '" & f & "'"
+        rules.add(
+          SchemaLawRule(
+            kind: KnobLawKind.klImplies,
+            srcIdx: nameToIdx.getOrDefault(f),
+            dstIdx: nameToIdx.getOrDefault(t),
+            origin: origin,
+          )
+        )
+  for rule in spec.requires:
+    let lhs = expandTarget(rule.src, idx)
+    let rhs = expandTarget(rule.dst, idx)
+    doAssert lhs.len > 0 and rhs.len > 0,
+      "schema '" & origin & "' requires rule matches zero knobs"
+    for f in lhs:
+      for t in rhs:
+        doAssert f != t,
+          "schema '" & origin & "' requires cannot self-target: '" & f & "'"
+        rules.add(
+          SchemaLawRule(
+            kind: KnobLawKind.klRequires,
+            srcIdx: nameToIdx.getOrDefault(f),
+            dstIdx: nameToIdx.getOrDefault(t),
+            msg: rule.msg,
+            origin: origin,
+          )
+        )
+  for (pPat, cPat) in spec.gates:
+    let parents = expandTarget(pPat, idx)
+    doAssert parents.len > 0, "schema '" & origin & "' gate parent matches zero knobs"
+    for parent in parents:
+      doAssert idx.byName.getOrDefault(parent).isBool,
+        "schema '" & origin & "' gate parent must be bool: '" & parent & "'"
+      let children = expandTarget(cPat, idx, skipSelf = parent)
+      doAssert children.len > 0,
+        "schema '" & origin & "' gate children match zero knobs"
+      for child in children:
+        doAssert child != parent,
+          "schema '" & origin & "' gate cannot self-target: '" & child & "'"
+        rules.add(
+          SchemaLawRule(
+            kind: KnobLawKind.klGate,
+            srcIdx: nameToIdx.getOrDefault(parent),
+            dstIdx: nameToIdx.getOrDefault(child),
+            origin: origin,
+          )
+        )
+  for rule in spec.conflicts:
+    let lhs = expandTarget(rule.a, idx)
+    let rhs = expandTarget(rule.b, idx)
+    doAssert lhs.len > 0 and rhs.len > 0,
+      "schema '" & origin & "' conflict rule matches zero knobs"
+    for a in lhs:
+      for b in rhs:
+        doAssert a != b,
+          "schema '" & origin & "' conflict cannot self-target: '" & a & "'"
+        rules.add(
+          SchemaLawRule(
+            kind: KnobLawKind.klConflict,
+            srcIdx: nameToIdx.getOrDefault(a),
+            dstIdx: nameToIdx.getOrDefault(b),
+            msg: rule.msg,
+            origin: origin,
+          )
+        )
+  return rules
 
 func compilePanel*(
     spec: PanelSpec, groups: openArray[(string, string, seq[KnobMeta])]
@@ -305,108 +354,192 @@ func compilePanel*(
       if k notin prependKeys:
         prependKeys.add(k)
 
-  var impliesEdges, gateEdges: seq[KnobEdge]
+  var impliesEdges: seq[KnobEdge]
   var requiresRules: seq[KnobRequiresRule]
+  var requiresRawMsgs: seq[string]
   var conflictRules: seq[KnobConflictRule]
+  var conflictRawMsgs: seq[string]
   var impliesMap, requiresMap: Table[string, seq[string]]
-  var gateParentMap: Table[string, string]
-  var gateParents: seq[string]
+  var seenImplies = initHashSet[KnobEdge]()
+  var seenRequires = initTable[KnobEdge, int]()
+  var seenConflicts = initTable[string, int]()
+  var rawGates: seq[RawGateCandidate]
 
   for m in idx.allMetas:
     if m.parent.len > 0:
-      if m.parent notin gateParents:
-        gateParents.add(m.parent)
-      gateParentMap[m.name] = m.parent
-      gateEdges.add((m.name, m.parent))
-
-  for (l, r) in spec.implies:
-    let lhs = expandTarget(l, idx)
-    let rhs = expandTarget(r, idx)
-    doAssert lhs.len > 0 and rhs.len > 0, "implies rule matches zero knobs"
-    for f in lhs:
-      doAssert idx.byName.getOrDefault(f).isBool,
-        "implies source must be bool: '" & f & "'"
-      for t in rhs:
-        doAssert idx.byName.getOrDefault(t).isBool,
-          "implies target must be bool: '" & t & "'"
-        doAssert f != t, "implies cannot self-target: '" & f & "'"
-        doAssert not isGateAncestor(gateParentMap, f, t),
-          "gated child '" & f & "' cannot imply its own gate ancestor '" & t & "'"
-        impliesEdges.add((f, t))
-        if t notin impliesMap.getOrDefault(f):
-          impliesMap.mgetOrPut(f, @[]).add(t)
-
-  for rule in spec.requires:
-    let lhs = expandTarget(rule.src, idx)
-    let rhs = expandTarget(rule.dst, idx)
-    doAssert lhs.len > 0 and rhs.len > 0, "requires rule matches zero knobs"
-    for f in lhs:
-      let fm = idx.byName.getOrDefault(f)
-      for t in rhs:
-        let tm = idx.byName.getOrDefault(t)
-        doAssert f != t, "requires cannot self-target: '" & f & "'"
-        doAssert not isGateAncestor(gateParentMap, f, t),
-          "conflicting gate and requires rule between '" & f & "' and '" & t & "'"
-        requiresRules.add(
-          KnobRequiresRule(
-            src: f, dst: t, msg: rule.msg, srcIsBool: fm.isBool, dstIsBool: tm.isBool
-          )
-        )
-        if t notin requiresMap.getOrDefault(f):
-          requiresMap.mgetOrPut(f, @[]).add(t)
-
+      rawGates.add((m.parent, m.name, ""))
+  for m in idx.allMetas:
+    for law in m.declaredLaws:
+      if law.kind == KnobLawKind.klGate:
+        rawGates.add((m.name, law.target, "schema '" & law.origin & "'"))
   for (pPat, cPat) in spec.gates:
     let parents = expandTarget(pPat, idx)
     doAssert parents.len > 0, "gate parent matches zero knobs"
     for parent in parents:
       doAssert idx.byName.getOrDefault(parent).isBool,
         "gate parent must be bool: '" & parent & "'"
-      if parent notin gateParents:
-        gateParents.add(parent)
       let children = expandTarget(cPat, idx, skipSelf = parent)
       doAssert children.len > 0, "gate children match zero knobs"
       for child in children:
-        doAssert child != parent and (
-          not gateParentMap.hasKey(child) or gateParentMap.getOrDefault(child) == parent
-        ), "invalid/conflicting gate rule for '" & child & "'"
-        if not gateParentMap.hasKey(child):
-          gateParentMap[child] = parent
-          gateEdges.add((child, parent))
+        rawGates.add((parent, child, "panel"))
 
-  for rule in requiresRules:
-    doAssert not isGateAncestor(gateParentMap, rule.src, rule.dst),
-      "conflicting gate and requires rule between '" & rule.src & "' and '" & rule.dst &
-        "'"
+  # Prove raw gate graph acyclic and perform order-independent single-parent reduction.
+  let reducedRes = reduceGateGraph(rawGates, idx.byName)
+  doAssert reducedRes.isOk(), reducedRes.error()
+  let reduced = reducedRes.get()
+  let gateParentMap = reduced.parentMap
+  let gateParents = reduced.gateParents
+  let gateEdges = reduced.edges
+  var edgeOrigins = reduced.edgeOrigins
 
-  var seenConflicts = initHashSet[string]()
+  template addImpliesEdge(f, t, origin: string) =
+    doAssert idx.byName.hasKey(f) and idx.byName.hasKey(t),
+      "implies references unknown knob: '" & f & " ==> " & t & "'"
+    doAssert idx.byName.getOrDefault(f).isBool,
+      "implies source must be bool: '" & f & "'"
+    doAssert idx.byName.getOrDefault(t).isBool,
+      "implies target must be bool: '" & t & "'"
+    doAssert f != t, "implies cannot self-target: '" & f & "'"
+    doAssert not isGateAncestor(gateParentMap, f, t),
+      "gated child '" & f & "' cannot imply its own gate ancestor '" & t & "'"
+    let edge: KnobEdge = (f, t)
+    if edge notin seenImplies:
+      seenImplies.incl(edge)
+      impliesEdges.add(edge)
+      if origin.len > 0:
+        edgeOrigins[edge] = origin
+    if t notin impliesMap.getOrDefault(f):
+      impliesMap.mgetOrPut(f, @[]).add(t)
+
+  template addRequiresRule(srcKey, dstKey, ruleMsg, ruleRawMsg: string) =
+    doAssert idx.byName.hasKey(srcKey) and idx.byName.hasKey(dstKey),
+      "requires references unknown knob: '" & srcKey & " --> " & dstKey & "'"
+    let fm = idx.byName.getOrDefault(srcKey)
+    let tm = idx.byName.getOrDefault(dstKey)
+    doAssert srcKey != dstKey, "requires cannot self-target: '" & srcKey & "'"
+    doAssert not isGateAncestor(gateParentMap, srcKey, dstKey),
+      "conflicting gate and requires rule between '" & srcKey & "' and '" & dstKey & "'"
+    let edge: KnobEdge = (srcKey, dstKey)
+    if seenRequires.hasKey(edge):
+      let prevIdx = seenRequires.getOrDefault(edge)
+      let prevMsg = requiresRules[prevIdx].msg
+      let prevRaw = requiresRawMsgs[prevIdx]
+      if prevMsg.len == 0:
+        requiresRules[prevIdx].msg = ruleMsg
+        requiresRawMsgs[prevIdx] = ruleRawMsg
+      elif ruleMsg.len > 0:
+        let useRaw = prevRaw.len > 0 and ruleRawMsg.len > 0
+        let conflict =
+          if useRaw:
+            prevRaw != ruleRawMsg
+          else:
+            prevMsg != ruleMsg
+        if conflict:
+          let shownPrev = if useRaw: prevRaw else: prevMsg
+          let shownNew = if useRaw: ruleRawMsg else: ruleMsg
+          doAssert false,
+            "conflicting custom messages for requires '" & srcKey & " --> " & dstKey &
+              "': '" & shownPrev & "' vs '" & shownNew & "'"
+    else:
+      seenRequires[edge] = requiresRules.len
+      requiresRules.add(
+        KnobRequiresRule(
+          src: srcKey,
+          dst: dstKey,
+          msg: ruleMsg,
+          srcIsBool: fm.isBool,
+          dstIsBool: tm.isBool,
+        )
+      )
+      requiresRawMsgs.add(ruleRawMsg)
+      if dstKey notin requiresMap.getOrDefault(srcKey):
+        requiresMap.mgetOrPut(srcKey, @[]).add(dstKey)
+
+  template addConflictRule(lhsKey, rhsKey, ruleMsg, ruleRawMsg: string) =
+    doAssert idx.byName.hasKey(lhsKey) and idx.byName.hasKey(rhsKey),
+      "conflict references unknown knob: '" & lhsKey & " >< " & rhsKey & "'"
+    let am = idx.byName.getOrDefault(lhsKey)
+    let bm = idx.byName.getOrDefault(rhsKey)
+    doAssert lhsKey != rhsKey, "conflict cannot self-target: '" & lhsKey & "'"
+    let pairKey =
+      if lhsKey < rhsKey:
+        lhsKey & "\0" & rhsKey
+      else:
+        rhsKey & "\0" & lhsKey
+    if seenConflicts.hasKey(pairKey):
+      let prevIdx = seenConflicts.getOrDefault(pairKey)
+      let prevMsg = conflictRules[prevIdx].msg
+      let prevRaw = conflictRawMsgs[prevIdx]
+      if prevMsg.len == 0:
+        conflictRules[prevIdx].msg = ruleMsg
+        conflictRawMsgs[prevIdx] = ruleRawMsg
+      elif ruleMsg.len > 0:
+        let useRaw = prevRaw.len > 0 and ruleRawMsg.len > 0
+        let conflict =
+          if useRaw:
+            prevRaw != ruleRawMsg
+          else:
+            prevMsg != ruleMsg
+        if conflict:
+          let shownPrev = if useRaw: prevRaw else: prevMsg
+          let shownNew = if useRaw: ruleRawMsg else: ruleMsg
+          doAssert false,
+            "conflicting custom messages for conflict '" & lhsKey & " >< " & rhsKey &
+              "': '" & shownPrev & "' vs '" & shownNew & "'"
+    else:
+      seenConflicts[pairKey] = conflictRules.len
+      conflictRules.add(
+        KnobConflictRule(
+          a: lhsKey, b: rhsKey, msg: ruleMsg, aIsBool: am.isBool, bIsBool: bm.isBool
+        )
+      )
+      conflictRawMsgs.add(ruleRawMsg)
+
+  # 1. Merge non-gate schema-bound domain laws carried on `KnobMeta.declaredLaws`.
+  for m in idx.allMetas:
+    for law in m.declaredLaws:
+      let srcTag = "schema '" & law.origin & "'"
+      let effRaw = if law.rawMsg.len > 0: law.rawMsg else: law.msg
+      case law.kind
+      of KnobLawKind.klGate:
+        discard
+      of KnobLawKind.klImplies:
+        addImpliesEdge(m.name, law.target, srcTag)
+      of KnobLawKind.klRequires:
+        addRequiresRule(m.name, law.target, law.msg, effRaw)
+      of KnobLawKind.klConflict:
+        addConflictRule(m.name, law.target, law.msg, effRaw)
+
+  # 2. Merge non-gate panel-local laws from `PanelSpec`.
+  for (l, r) in spec.implies:
+    let lhs = expandTarget(l, idx)
+    let rhs = expandTarget(r, idx)
+    doAssert lhs.len > 0 and rhs.len > 0, "implies rule matches zero knobs"
+    for f in lhs:
+      for t in rhs:
+        addImpliesEdge(f, t, "panel")
+
+  for rule in spec.requires:
+    let lhs = expandTarget(rule.src, idx)
+    let rhs = expandTarget(rule.dst, idx)
+    doAssert lhs.len > 0 and rhs.len > 0, "requires rule matches zero knobs"
+    for f in lhs:
+      for t in rhs:
+        addRequiresRule(f, t, rule.msg, rule.msg)
+
   for rule in spec.conflicts:
     let lhs = expandTarget(rule.a, idx)
     let rhs = expandTarget(rule.b, idx)
     doAssert lhs.len > 0 and rhs.len > 0, "conflict rule matches zero knobs"
     for a in lhs:
-      let am = idx.byName.getOrDefault(a)
       for b in rhs:
-        let bm = idx.byName.getOrDefault(b)
-        doAssert a != b, "conflict cannot self-target: '" & a & "'"
-        let pairKey =
-          if a < b:
-            a & "\0" & b
-          else:
-            b & "\0" & a
-        if pairKey notin seenConflicts:
-          seenConflicts.incl(pairKey)
-          conflictRules.add(
-            KnobConflictRule(
-              a: a, b: b, msg: rule.msg, aIsBool: am.isBool, bIsBool: bm.isBool
-            )
-          )
+        addConflictRule(a, b, rule.msg, rule.msg)
 
   # `implies` (`==>`) and `gates` (`?>`) drive fixpoint loops, so both must be acyclic.
   # Mutual `requires` (`a --> b` and `b --> a`) is checked without loops.
   proveNoTransitiveGateCycles(gateParents, gateParentMap, impliesMap)
-  assertAcyclic(impliesEdges, "implies (==>)")
-  assertAcyclic(gateEdges, "gates (?>)")
-  assertAcyclic(impliesEdges & gateEdges, "implies + gates")
+  assertAcyclic(impliesEdges, "implies (==>)", edgeOrigins)
+  assertAcyclic(impliesEdges & gateEdges, "implies + gates", edgeOrigins)
   proveConflictFreedom(idx, impliesMap, requiresMap, gateParentMap, conflictRules)
 
   var compiled = CompiledPanel(
@@ -425,7 +558,7 @@ func compilePanel*(
 func assertPanelMatchesState*[TargetState](
     panel: static CompiledPanel
 ) {.compileTime.} =
-  ## Proves `TargetState` matches `panel.allMetas` by schema, defaults, and gates.
+  ## Proves `TargetState` matches `panel.allMetas` by schema, defaults, gates, and schema laws.
   let stateMetas = schemaMetas(default(TargetState))
   assertSchemaUnique(stateMetas)
   var stateByName = initTable[string, KnobMeta]()
@@ -433,6 +566,8 @@ func assertPanelMatchesState*[TargetState](
     stateByName[sm.name] = sm
   var panelNames = initHashSet[string]()
   for pm in panel.allMetas:
+    doAssert pm.name notin panelNames,
+      "panel contains duplicate knob metadata '" & pm.name & "' on " & $TargetState
     panelNames.incl(pm.name)
     doAssert stateByName.hasKey(pm.name),
       "panel knob '" & pm.name & "' does not exist on target state " & $TargetState
@@ -448,13 +583,11 @@ func assertPanelMatchesState*[TargetState](
       sm.defaultValue == pm.defaultValue,
       "panel knob '" & pm.name & "' required/default metadata does not match " &
         $TargetState
-    if sm.parent.len > 0:
-      doAssert pm.parent == sm.parent,
-        "panel knob '" & pm.name & "' gate parent '" & pm.parent & "' does not match " &
-          $TargetState & " structural optGroup gate '" & sm.parent & "'"
   for name in stateByName.keys():
     doAssert name in panelNames,
       "target state " & $TargetState & " has knob '" & name &
         "' not declared in panel groups"
+  let lawRes = checkPanelHasSchemaLaws(panel, stateMetas, $TargetState)
+  doAssert lawRes.isOk(), lawRes.error()
 
 {.pop.}

@@ -84,11 +84,11 @@ Because `CorpBaseline` is compiled into the binary as a constant, `verifyOrgPane
 Cross-option dependencies usually hide in procedural `if` branches that only run when tests happen to hit that combination. A `panel` states them directly as four graph laws:
 
 - `a ==> b` (**implies**): enabling boolean `a` activates boolean `b` (and `b`'s gate ancestors) at `a`'s rank, so enabling `mtls` enables `tls` with `mtls`'s provenance.
-- `a ?> b` (**gates**): boolean `a` controls whether `b` takes effect. When `node.toml` supplies `tls-cert` while `tls` is `false`, `nim-knobs` validates `tls-cert` immediately, parks it in `deferred` storage, and appends `KnobNotice(kind: nkGateIgnored)` to `notices`. Once another overlay enables `tls = true`—directly or through `mtls ==> tls`—the parked certificate replays into live state with its original `toml` provenance intact. Closing a gate over a `mandatory` child fails atomically.
+- `a ?> b` (**gates**): boolean `a` controls whether `b` takes effect. When `node.toml` supplies `tls-cert` while `tls` is `false`, `nim-knobs` validates `tls-cert` immediately, parks it in `deferred` storage, and appends `KnobNotice(kind: nkGateIgnored)` to `notices`. Once another overlay enables `tls = true`—directly or through `mtls ==> tls`—the parked certificate replays into live state with its original `toml` provenance intact. Closing a gate over a `mandatory` child fails atomically (except a boolean locked to `false` whose live typed value is already `false`, or inside a closed `optGroup`).
 - `a --> b` (**requires**): active `a` requires active `b`, including mutual pairs (`tlsCert --> tlsKey` and `tlsKey --> tlsCert`).
 - `a >< b` (**conflicts**): `a` and `b` cannot be active together (`ephemeral >< dataDir`).
 
-Both `-->` and `><` use one definition of an **active knob**: behind a disabled `?>` gate every child is inert; booleans are active when `true`; `string`, `Opt`, and `seq` fields are active when non-empty; numeric, `enum`, and `distinct` scalar knobs are active when provenanced by an overlay or seeded by a surface `defaults` rule.
+Both `-->` and `><` use one definition of an **active knob**: behind a disabled `?>` gate every child is inert; booleans are active when `true`; strings are active when non-whitespace; `Opt[T]` is active when `isSome()` with a non-empty/true inner value; `seq[T]` is active when any element is non-empty; numeric, `enum`, and non-sentinel `distinct` scalar knobs are active when provenanced by an overlay or seeded by a surface `defaults` rule.
 
 ![Mechanical interlocking levers with cover latch and sliding cam](images/story/03-interlocks.jpg)
 *`--tls-cert` parsed cleanly; `--tls` was still false.*

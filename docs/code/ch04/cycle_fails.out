@@ -1,1 +1,1 @@
-fatal.nim(53, 5) Error: unhandled exception: knobs/internal/prover.nim(74, 7) `state.getOrDefault(v) != 1` panel implies (==>) cycle at 'beta' [AssertionDefect]
+fatal.nim(53, 5) Error: unhandled exception: knobs/internal/prover.nim(72, 3) `res.isOk()` panel implies (==>) cycle at 'beta' (via 'alpha' from panel) [AssertionDefect]

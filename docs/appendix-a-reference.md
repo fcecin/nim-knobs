@@ -6,7 +6,7 @@
 
 | Import | Contents | External / Stdlib Scope |
 | --- | --- | --- |
-| `import knobs/core` | Pure Layer 1 DSLs, resolver, CTFE prover, and checked overlay builder (`knobs` macro, `panel` macro, `compilePanel`, `PanelSpec`, `KnobEdge`, `KnobRequiresRule`, `KnobConflictRule`, `KnobSession`, `KnobRank`, `krDefault`, `rank`, `outranks`, `Secret`, `secret`, `reveal`, `$`, `==`, `hash`, `KnobOverlay`, `OverlayEntry`, `knobEntry`, `OverlayBuilder`, `initOverlayBuilder`, `emit`, `finish`, `diffOverlay`, `toKnobScalar`, `toKnobVal`, `KnobInvariant`, `KnobNotice`, `KnobNoticeKind`, `KnobProvenance`, `KnobMeta`, `CompiledPanel`, `KnobScalar`, `KnobScalarKind`, `KnobVal`, `{.knob.}`, `{.knobGroup.}`, `{.knobOptGroup.}`, `parseKnobScalar`, `schemaMetas`, `formatKnobs`, `diff`, `fieldsDiffer`, `readKnobStr`, `initSession`, `apply`, `retract`, `retractMany`, `verify`, `state`, `provenance`, `notices`, `overlays`, `source`, `explain`, `deferredVal`, `updatePriv`, `results`, `Table` accessors). | Zero `std/os`, zero `std/net`, zero wire codecs, zero surface types. |
+| `import knobs/core` | Pure Layer 1 DSLs, resolver, CTFE prover, and checked overlay builder (`knobs` macro, `panel` macro, `compilePanel`, `PanelSpec`, `KnobEdge`, `KnobRequiresRule`, `KnobConflictRule`, `KnobSession`, `KnobRank`, `krDefault`, `rank`, `outranks`, `Secret`, `secret`, `reveal`, `$`, `==`, `hash`, `KnobOverlay`, `OverlayEntry`, `knobEntry`, `OverlayBuilder`, `initOverlayBuilder`, `emit`, `finish`, `diffOverlay`, `toKnobScalar`, `toKnobVal`, `KnobInvariant`, `KnobNotice`, `KnobNoticeKind`, `KnobLawKind`, `DeclaredKnobLaw`, `KnobProvenance`, `KnobMeta`, `CompiledPanel`, `KnobScalar`, `KnobScalarKind`, `KnobVal`, `{.knob.}`, `{.knobGroup.}`, `{.knobOptGroup.}`, `parseKnobScalar`, `schemaMetas`, `formatKnobs`, `diff`, `fieldsDiffer`, `readKnobStr`, `initSession`, `apply`, `retract`, `retractMany`, `verify`, `state`, `provenance`, `notices`, `overlays`, `source`, `explain`, `deferredVal`, `updatePriv`, `results`, `Table` accessors). | Zero `std/os`, zero `std/net`, zero wire codecs, zero surface types. |
 | `import knobs` | Re-exports all of `knobs/core` plus `KnobLoadKind`, `CliWireOutput`, `krCli`, `krEnv`, `krToml`, `krJson`, `KnobLoad`, `$`, `surface` macro, `loadToml`, `parseToml`, `toToml`, `toJson`. | Layer 1 + CLI/Env/TOML/JSON wire adapters. Zero `std/net`, zero `std/json`, zero `std/parsejson`. |
 | `import knobs/scalars` | Opt-in `Seconds` duration type, `MaxDurationSeconds`, `Secret[T]`, `secret`, `reveal`, `results`, `<`, `<=`, `==`, `$`, `parseKnobScalar`, and custom parser helpers (`KnobScalar`, `KnobScalarKind`, `KnobVal`, `knobRaw`, `knobStr`, `knobBool`, `knobInt`, `knobFloat`, `knobJsonObject`, `knobVal`, `knobSeq`, `parseBaseUInt64`, `parseBoolValue`, `parseSignedValue`, `parseUnsignedValue`, `parseFloatValue`, `parseDurationSeconds`, `parseEnumIgnoreCase`, `expectStringScalar`, `toKnobScalar`, `toKnobVal`). | Pure Layer 1 (zero `std/os`, zero `std/net`, zero wire codecs). |
 | `import knobs/json` | Pure-Nim strict RFC 8259 flat JSON helpers (`FlatJsonKind`, `FlatJsonEntry`, `parseJsonFlatObject`, `peekJsonScalar`, `escapeJsonStr`, `toJson`, `knobJsonObject`, `kebabToCamel`, `MaxJsonBytes`, `MaxJsonEntries`, `MaxJsonArrayItems`, `MaxJsonTotalItems`, `MaxJsonNesting`). | Zero `std/os`, zero `std/net`, zero `std/json`, zero `std/parsejson`. |
@@ -35,16 +35,25 @@ knobs ConfName:
 
   # Pure CTFE-evaluable type-bound invariants (`{.knobCheck.}`):
   check expr: "error message"
+
+  # Optional schema-bound domain laws (`{.knobLaws.}`, precedence-invariant only;
+  # `prepend` belongs on `panel`):
+  laws:
+    a ==> b
+    a --> b: "optional message"
+    a ?> b
+    a >< b: "optional message"
 ```
 
 Generated for every `knobs` struct:
 - Exported `ConfName*` object type annotated with `{.knob.}` / `{.knobGroup.}` / `{.knobOptGroup.}` pragmas and type-bound defining-module codec hooks (`knobReadConfName*`, `knobCodecConfName*`) so downstream modules keep custom `parseKnobScalar`, `toKnobScalar`, `$`, and `==` isolated
 - `$` (non-empty `Secret[T]` fields render as `<redacted>`)
 - `checkConfNameInvariants*` (always emitted, delegating to `runKnobInvariants`, checked at CTFE on struct defaults whenever no `required` field is empty), plus exported generic `checkConfNameSelf*` attached via `{.knobCheck.}` when `check` clauses are present
+- Exported generic `lawsConfNameSelf*` attached via `{.knobLaws.}` when `laws:` graph rules are present (proved at CTFE with fixpoint defaults — so any custom `parseKnobScalar` overloads for fields on `ConfName`, such as `knobs/net` for `Port`/`IpAddress`, must be imported where `ConfName` is defined — and propagated automatically via `KnobMeta.declaredLaws` into `panel`, raw `compilePanel`, standalone `surface`, and `parseToml`/`loadToml`)
 
 Direct Layer 2 TOML & JSON helpers on any `knobs` struct (via `import knobs`):
-- `ConfName.loadToml(path, ignoreUnknown = false, tomlFlag = "")` / `ConfName().loadToml(...)` -> `Result[ConfName, string]`
-- `ConfName.parseToml(content, ignoreUnknown = false, tomlFlag = "")` / `ConfName().parseToml(...)` -> `Result[ConfName, string]`
+- `ConfName.loadToml(path, ignoreUnknown = false, tomlFlag = "")` / `ConfName().loadToml(...)` -> `Result[ConfName, string]` (enforces schema-bound `laws:` automatically and returns the resolved struct directly; use a `surface` load if you also need `nkGateIgnored` notices or provenance)
+- `ConfName.parseToml(content, ignoreUnknown = false, tomlFlag = "")` / `ConfName().parseToml(...)` -> `Result[ConfName, string]` (enforces schema-bound `laws:` automatically and returns the resolved struct directly; use a `surface` load if you also need `nkGateIgnored` notices or provenance)
 - `toToml(obj)` / `toToml(session)` -> redacted flat TOML 1.0 string (`session` overloads project strictly admitted surface keys with kebab `rename`s)
 - `toJson(obj, camelKeys = false)` / `toJson(session, camelKeys = false)` -> redacted flat RFC 8259 JSON string (`session` overloads project strictly admitted surface keys, surface `rename`s, and camelCase automatically on every `keys = camel` surface)
 
@@ -64,7 +73,7 @@ panel PanelName(slotA: ConfA, slotB: ConfB):
 ```
 
 Generated panel symbols:
-- `PanelNameState*` (composite object holding member `knobs` structs with type-bound defining-module codec hooks `knobReadPanelNameState*` / `knobCodecPanelNameState*`), `const PanelName*` (carrying `PanelName.groups` and enriched `PanelName.allMetas`)
+- `PanelNameState*` (composite object holding member `knobs` structs with type-bound defining-module codec hooks `knobReadPanelNameState*` / `knobCodecPanelNameState*`), `const PanelName*` (carrying `PanelName.groups` and enriched `PanelName.allMetas` including `isPrepend`, `implies`, `requires`, `conflicts`, and `parent`)
 - `PanelName.rank("rankName")` (compile-time-checked `KnobRank` lookup)
 - `checkPanelNameInvariants*` (and `checkPanelNameSelf*` attached via `{.knobCheck.}` when `check` clauses are present)
 - `initPanelNameSession*(): KnobSession[PanelNameState]` and `initPanelNameSession*(baseState, validate = true): Result[KnobSession[PanelNameState], string]`
